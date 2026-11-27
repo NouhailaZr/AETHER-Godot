@@ -254,8 +254,9 @@ var delta_p: float = 0.0
 var api_url := "https://ssd.jpl.nasa.gov/api/horizons.api"
 var api_url_designation := "https://ssd.jpl.nasa.gov/api/horizons_support.api"
 
-# url encode semicolon
-const SC := "%3B"
+# Build the Horizons command as plain text; URI-encode it once with the other
+# query values in request_ephemeris(). A pre-encoded semicolon becomes %253B.
+const SC := ";"
 
 # var quantities := "1,19,20,23"
 var quantities := "1,16,19,20,24,27,28,41,47"
@@ -331,11 +332,10 @@ func _on_search_btn_pressed() -> void:
 	if start_date == null:
 		Util.create_popup("Error", "Please select a valid start date.")
 		return
-	if step_size <= 0:
-		Util.create_popup("Error", "Please select a valid step size (greater than 0).")
+	if step_size < 1.0:
+		Util.create_popup("Error", "Please select a valid step size of at least 1 hour.")
 		return
 
-	print("Fetching designation ID for:", query)
 	get_designation_id(query)
 	
 
@@ -343,60 +343,46 @@ func _on_search_btn_pressed() -> void:
 func get_designation_id(comet_name: String) -> void:
 	_show_loading_label(true)
 	var url_request := "%s?sstr=%s&time-span=1&www=1" % [api_url_designation, comet_name.uri_encode()]
-	print("Designation ID Request URL: ", url_request)
-	# encode url
-	
-	var tls_options := TLSOptions.client_unsafe()
-	http_request_name.set_tls_options(tls_options)
 	var error := http_request_name.request(url_request)
-	var error_msg: String = ""
-	match error:
-		OK:
-			error_msg = "HTTP request sent successfully."
-		ERR_UNCONFIGURED:
-			_show_loading_label(false)
-			error_msg = "HTTPRequest node is not configured."
-		ERR_BUSY:
-			_show_loading_label(false)
-			error_msg = "HTTPRequest node is busy with another request."
-		ERR_INVALID_PARAMETER:
-			_show_loading_label(false)
-			error_msg = "Invalid parameter provided to HTTPRequest."
-		ERR_CANT_CONNECT:
-			_show_loading_label(false)
-			error_msg = "Cannot connect to the server."
-		_:
-			_show_loading_label(false)
-			error_msg = "Default error message."
-	print("HTTP Request Status: ", error_msg)
+	if error != OK:
+		_show_loading_label(false)
+		Util.create_popup("Error", "Unable to start the JPL request: %s" % error_string(error))
 
 ## 3.Handle designation ID response
 func _http_request_name_completed(_result: int, _response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	_show_loading_label(false)
-	var json_parser := JSON.new()
-	var body_string := body.get_string_from_utf8()
-	json_parser.parse(body_string)
-	# print(json_parser.data)
+	# The Horizons support API deliberately uses HTTP 300 when a search has
+	# multiple valid orbit solutions. Its JSON list must still be presented.
 	if _response_code != 200 and _response_code != 300:
 		print("Error, response code: ", _response_code)
-		Util.create_popup("Error", "Errore in chiamata.\n")
+		Util.create_popup("Error", _jpl_http_error(_response_code, body))
 		return
-	if json_parser.data.has("error"):
-		Util.create_popup("Error", "Failed to retrieve designation ID:\n%s" % json_parser.data.error)
+	var response := _parse_json_object(body)
+	if response.is_empty():
+		Util.create_popup("Error", "The JPL service returned an invalid response.")
 		return
-	if json_parser.data.count == 0:
+	if response.has("error"):
+		Util.create_popup("Error", "Failed to retrieve designation ID:\n%s" % response["error"])
+		return
+	var result_count := int(response.get("count", 0))
+	if result_count == 0:
 		Util.create_popup("Error", "No designation ID found for the given name.")
 		return
 	# if count is 1, then there's no need to retrieve the designatn id
-	if json_parser.data.count == 1:
-		var des_id: String = json_parser.data.data.id
-		print("Designation ID found:", des_id)
+	if result_count == 1:
+		var designation: Variant = response.get("data", {})
+		if not designation is Dictionary or not designation.has("id"):
+			Util.create_popup("Error", "The JPL designation response is incomplete.")
+			return
+		var des_id := str(designation["id"])
 		var command_parameter := "DES=" + str(des_id) + SC + "NOFRAG" + SC
-		print("Command Parameter: ", command_parameter)
 		request_ephemeris(command_parameter)
 		return
 	# else, show a popup to select the designation id
-	var raw_list: Array = json_parser.data.list
+	var raw_list: Array = response.get("list", [])
+	if raw_list.is_empty():
+		Util.create_popup("Error", "The JPL designation list is empty.")
+		return
 	# print(raw_list)
 	var designation_options: Array[Dictionary] = []
 	# convert raw_list to array of dictionaries through json
@@ -409,25 +395,41 @@ func _http_request_name_completed(_result: int, _response_code: int, _headers: P
 	for i in range(designation_options.size()):
 		var option := designation_options[i]
 		var display_text := "%s " % [option.name]
-		des_options_popup.add_item(display_text, i)
-		des_options_popup.set_item_metadata(i, {"id": option.id, "orbit_id": option.orbit_id})
+		des_options_popup.add_item(display_text)
+		var item_index := des_options_popup.item_count - 1
+		des_options_popup.set_item_metadata(item_index, {"id": option.id, "orbit_id": option.orbit_id})
 	des_options_popup.popup_centered()
 	des_options_popup.popup()
 
 
 ## 3B.Handle designation selection from popup
 func _on_design_options_popup_menu_id_pressed(id: int) -> void:
-	print("AAAAAAAA")
-	var selected_option: Dictionary = des_options_popup.get_item_metadata(id)
-	print("Selected designation ID: ", selected_option)
+	var item_index := des_options_popup.get_item_index(id)
+	if item_index < 0:
+		Util.create_popup("Error", "The selected JPL orbit is no longer available.")
+		return
+	var metadata: Variant = des_options_popup.get_item_metadata(item_index)
+	if not metadata is Dictionary or not metadata.has("id") or not metadata.has("orbit_id"):
+		Util.create_popup("Error", "The selected JPL orbit is invalid.")
+		return
+	var selected_option: Dictionary = metadata
 	var command_parameter := "DES=" + str(selected_option["id"]) + SC + "NOFRAG" + SC + "SOLN=" + str(selected_option["orbit_id"]) + SC
-	print("Command Parameter: ", command_parameter)
 	request_ephemeris(command_parameter)
 	# You can now use the selected_option (which contains the ID) for further processing.
 
 ## 4.Send ephemeris request. Command must be in the form of DES=designation_id;NOFRAG;SOLN=orbit_id; or DES=designation_id;
 func request_ephemeris(command_parameter: String) -> void:
+	if step_size < 1.0:
+		Util.create_popup("Error", "Please select a valid step size of at least 1 hour.")
+		return
 	_show_loading_label(true)
+	var url := _build_ephemeris_url(command_parameter)
+	var error := http_request.request(url)
+	if error != OK:
+		_show_loading_label(false)
+		Util.create_popup("Error", "Unable to start the JPL request: %s" % error_string(error))
+
+func _build_ephemeris_url(command_parameter: String) -> String:
 	var params := {
 			"format": "json",
 			"COMMAND": "'%s'" % [command_parameter],
@@ -436,7 +438,6 @@ func request_ephemeris(command_parameter: String) -> void:
 			"EPHEM_TYPE": "OBSERVER",
 			"CENTER": "'500@399'", # Geocentric (Observatory at the center of Earth)
 			
-			"STEP_SIZE": "'%sh'" % int(step_size),
 			"ANG_FORMAT": "DEG",
 			"QUANTITIES": "'%s'" % quantities
 		}
@@ -445,69 +446,44 @@ func request_ephemeris(command_parameter: String) -> void:
 	else:
 		params["START_TIME"] = "'%s 00:00'" % start_date.date("YYYY-MM-DD")
 		params["STOP_TIME"] = "'%s 00:00'" % end_date.date("YYYY-MM-DD")
+		params["STEP_SIZE"] = "'%sh'" % int(step_size)
 		# Construct the query string from the parameters
 	var query_string := ""
 	for key: String in params.keys():
 		if query_string != "":
 			query_string += "&"
-		query_string += "%s=%s" % [key, params[key]]
-	var url := "{api_url}?{query_string}".format({"api_url": api_url, "query_string": query_string})
-	# make a post instead of get
-	#
-
-	# print("API URL:")
-	print("Request URL: ", url)
-	var tls_options := TLSOptions.client_unsafe()
-	http_request.set_tls_options(tls_options)
-	var error := http_request.request(url)
-	var error_msg: String = ""
-	match error:
-		OK:
-			error_msg = "HTTP request sent successfully."
-		ERR_UNCONFIGURED:
-			_show_loading_label(false)
-			error_msg = "HTTPRequest node is not configured."
-		ERR_BUSY:
-			_show_loading_label(false)
-			error_msg = "HTTPRequest node is busy with another request."
-		ERR_INVALID_PARAMETER:
-			_show_loading_label(false)
-			error_msg = "Invalid parameter provided to HTTPRequest."
-		ERR_CANT_CONNECT:
-			_show_loading_label(false)
-			error_msg = "Cannot connect to the server."
-		_:
-			_show_loading_label(false)
-			error_msg = "Default error message."
-	print("HTTP Request Status: ", error_msg)
-	# Util.create_popup("Request Status", error_msg)
-	if error != OK:
-		push_error("An error occurred in the HTTP request.")
-	print("----------")
+		query_string += "%s=%s" % [key, str(params[key]).uri_encode()]
+	return "{api_url}?{query_string}".format({"api_url": api_url, "query_string": query_string})
 
 ## 5.Handle ephemeris response
 func _http_request_completed(result: int, _response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	_show_loading_label(false)
-	var json_parser := JSON.new()
-	var body_string := body.get_string_from_utf8()
-	json_parser.parse(body_string)
-	# print("JSON\n")
-	# print(body_string)
-	# Util.create_popup("Data Loaded", body_string)
-	if _response_code != 200 or json_parser.data.has("error"):
-		push_error("Error: %s" % json_parser.data.error)
-		Util.create_popup("Error", "Failed to retrieve ephemeris data:\n%s" % json_parser.data.error)
+	if _response_code < 200 or _response_code >= 300:
+		Util.create_popup("Error", _jpl_http_error(_response_code, body))
 		return
-
-	var data: Variant = json_parser.data
-	var eph_tmp := parse_ephemeris(data.result)
+	var data := _parse_json_object(body)
+	if data.is_empty():
+		Util.create_popup("Error", "The JPL service returned an invalid response.")
+		return
+	if data.has("error"):
+		push_error("JPL error: %s" % data["error"])
+		Util.create_popup("Error", "Failed to retrieve ephemeris data:\n%s" % data["error"])
+		return
+	if not data.has("result"):
+		Util.create_popup("Error", "The JPL ephemeris response is incomplete.")
+		return
+	var result_text := str(data["result"])
+	if not result_text.contains("$$SOE") or not result_text.contains("$$EOE"):
+		Util.create_popup("JPL did not return ephemeris data", _jpl_result_message(result_text))
+		return
+	var eph_tmp := parse_ephemeris(result_text)
 	if eph_tmp == "":
-		push_error("Failed to parse ephemeris data.")
 		Util.create_popup("Error", "Failed to parse ephemeris data. One or more fields may be wrong.")
 		return
-	json_parser.parse(eph_tmp)
-	print("Json:\n")
-	print(json_parser.data)
+	var json_parser := JSON.new()
+	if json_parser.parse(eph_tmp) != OK or not json_parser.data is Dictionary:
+		Util.create_popup("Error", "AETHER could not decode the parsed ephemeris data.")
+		return
 	var ephemeris_data: Variant = json_parser.data
 
 	$Control/ECLineEdit.text = str(ephemeris_data.ec)
@@ -518,6 +494,40 @@ func _http_request_completed(result: int, _response_code: int, _headers: PackedS
 	$Control/INLineEdit.text = str(ephemeris_data.inc)
 	clear_container()
 	populate_container(ephemeris_data.data)
+
+func _parse_json_object(body: PackedByteArray) -> Dictionary:
+	var json_parser := JSON.new()
+	if json_parser.parse(body.get_string_from_utf8()) != OK:
+		return {}
+	return json_parser.data if json_parser.data is Dictionary else {}
+
+func _jpl_http_error(code: int, body: PackedByteArray) -> String:
+	var response := _parse_json_object(body)
+	var detail := str(response.get("error", "")).strip_edges()
+	if detail.is_empty():
+		detail = str(response.get("message", "")).strip_edges()
+	if detail.is_empty():
+		detail = body.get_string_from_utf8().strip_edges()
+	if detail.is_empty():
+		return "The JPL service returned HTTP status %d." % code
+	return "The JPL service returned HTTP status %d:\n%s" % [code, detail.left(1200)]
+
+func _jpl_result_message(result_text: String) -> String:
+	# Horizons may report a valid HTTP response while declining to generate a
+	# table. Show its explanation instead of treating the missing marker as a
+	# parser failure.
+	var lines := result_text.split("\n")
+	var useful: Array[String] = []
+	for line in lines:
+		var trimmed := line.strip_edges()
+		if trimmed.is_empty() or trimmed.begins_with("***") or trimmed.begins_with("Ephemeris / API_USER"):
+			continue
+		var lower := trimmed.to_lower()
+		if "error" in lower or "no ephemeris" in lower or "cannot" in lower or "invalid" in lower or "no matches" in lower or "outside" in lower or "exceed" in lower or "time span" in lower:
+			useful.append(trimmed)
+	if useful.is_empty():
+		return "The response contained no ephemeris table. Check the selected orbit, dates and time step, then retry.\n\nJPL response:\n" + result_text.strip_edges().right(900)
+	return "The response contained no ephemeris table:\n" + "\n".join(useful).left(1200)
 
 
 func parse_ephemeris(data: String) -> String:

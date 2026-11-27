@@ -4,8 +4,6 @@ extends CanvasLayer
 ## Called by Navbar._on_file_explorer_file_selected()
 ## Save the data into the SaveManager.config structure
 func save_data() -> void:
-	print("Distanza sole: " + $Control/EditSunCometDist.text)
-	print(Util.jpl_data)
 	SaveManager.config.set_value("comet", "selected_date", Util.date_label.text)
 	SaveManager.config.set_value("comet", "distance_from_sun", $Control/EditSunCometDist.text)
 	SaveManager.config.set_value("comet", "direction", $Control/EditCometDir/SanitizedEdit.text)

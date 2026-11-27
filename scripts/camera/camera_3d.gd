@@ -39,9 +39,7 @@ func _ready() -> void:
 	clear_current()
 	pass
 func disable_camera() -> void:
-	print("DISABLED")
 	clear_current()
-	print($Camera3D.current)
 func _input(event: InputEvent) -> void:
 	# Receives mouse motion
 	if event is InputEventMouseMotion:

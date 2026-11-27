@@ -1,0 +1,9 @@
+[gd_scene load_steps=3 format=3]
+
+[ext_resource type="Script" path="res://tests/release_ui_validation.gd" id="1"]
+[ext_resource type="PackedScene" path="res://scenes/world.tscn" id="2"]
+
+[node name="World" instance=ExtResource("2")]
+
+[node name="ReleaseValidation" type="Node" parent="."]
+script = ExtResource("1")

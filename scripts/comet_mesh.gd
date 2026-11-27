@@ -212,7 +212,6 @@ func tick(n_iteration: int) -> void:
 ## Then it computes the final position of each particle
 func instant_simulation() -> void:
 	simulation_setup()
-	print("Instant simulation with n_steps:%d and angle_per_step:%f" % [n_steps, angle_per_step])
 	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
 		emitter.instant_simulation(n_steps, angle_per_step)
 	animation_slider.instant_simulation()
@@ -260,8 +259,7 @@ func animation_started() -> void:
 		ANIMATION_STATE.STOPPED:
 			animation_state = ANIMATION_STATE.STARTED
 		_:
-			print("From RESUME to STARTED should never happen")
-			pass
+			push_warning("Unexpected animation transition to STARTED")
 			
 	if animation_state == ANIMATION_STATE.STARTED:
 		simulation_setup()
@@ -591,11 +589,6 @@ func update_subsolar_latitude() -> void:
 	# var true_anomaly := deg_to_rad(272.6)
 	Util.subsolar_latitude = asin(sin(I) * sin(true_anomaly + phi))
 	Util.subsolar_lat_line_edit.text = str("%.2f" % rad_to_deg(Util.subsolar_latitude))
-	print("I: ", I)
-	print("phi: ", phi)
-	print("true_anomaly: ", true_anomaly)
-	print("Util.subsolar_latitude: ", Util.subsolar_latitude)
-	print("Util.subsolar_lat_line_edit.text: ", Util.subsolar_lat_line_edit.text)
 
 func update_velocity_axis() -> void:
 	if not is_node_ready():

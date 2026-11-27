@@ -233,7 +233,6 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 			for _particle_index in range(1, density):
 				_append_data_to_mm_buffer(mm_buffer, ith_transform, color)
 
-	print("buffer_size: %d" % mm_buffer.size())
 	# numerical integration to reconstruct diffusion particles
 	if density > 0 and diffusion > 0:
 		@warning_ignore("integer_division")

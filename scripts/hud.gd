@@ -48,7 +48,7 @@ func _ready() -> void:
 	_setup_credits_page()
 	_setup_top_navigation_layer()
 	_setup_fullscreen_viewer()
-	call_deferred("_layout_top_navigation")
+	call_deferred("_layout_top_navigation_after_layout")
 	call_deferred("_layout_fullscreen_button")
 	call_deferred("setup_tab_order")
 	call_deferred("_setup_help_page")
@@ -84,18 +84,23 @@ func _setup_top_navigation_layer() -> void:
 	top_navigation_layer = $TopNavigationControls
 	top_save_button = $TopNavigationControls/SaveBtn
 	top_load_button = $TopNavigationControls/LoadBtn
+	var tab_bar: TabBar = $Body/ModelPanel/Navbar.get_tab_bar()
+	if not tab_bar.resized.is_connected(_layout_top_navigation):
+		tab_bar.resized.connect(_layout_top_navigation)
 
 func _layout_top_navigation() -> void:
-	if not automatic_layout:
-		return
 	var tabs: TabContainer = $Body/ModelPanel/Navbar
 	var tab_bar: TabBar = tabs.get_tab_bar()
 	var tab_rect := tab_bar.get_global_rect()
 	if tab_rect.size.x <= 0.0 or tab_rect.size.y <= 0.0:
 		return
-	var final_tab_rect := tab_bar.get_tab_rect(tab_bar.tab_count - 1)
 	var button_size := Vector2(36, 36)
-	var first_x := tab_rect.position.x + final_tab_rect.end.x + 14.0
+	var tabs_right := 0.0
+	for tab_index in range(tab_bar.tab_count):
+		tabs_right = maxf(tabs_right, tab_bar.get_tab_rect(tab_index).end.x)
+	var first_x := tab_rect.position.x + tabs_right + 14.0
+	var viewport_width := get_viewport().get_visible_rect().size.x
+	first_x = minf(first_x, viewport_width - button_size.x * 2.0 - 20.0)
 	for index in range(2):
 		var button: Button = top_save_button if index == 0 else top_load_button
 		button.set_anchors_and_offsets_preset(Control.PRESET_TOP_LEFT)
@@ -103,6 +108,12 @@ func _layout_top_navigation() -> void:
 		button.add_theme_constant_override("icon_max_width", 24)
 		button.global_position = Vector2(first_x + index * 44.0, tab_rect.position.y - 10.0)
 		button.size = button_size
+
+func _layout_top_navigation_after_layout() -> void:
+	# Containers finish resolving their width over the first rendered frames.
+	await get_tree().process_frame
+	await get_tree().process_frame
+	_layout_top_navigation()
 
 func _setup_fullscreen_viewer() -> void:
 	fullscreen_controls_layer = $FullscreenViewerControls
@@ -350,9 +361,7 @@ func _place_control(control: Control, rect: Rect2) -> void:
 	control.size = rect.size
 
 func _layout_nucleus_parameters() -> void:
-	if not automatic_layout:
-		return
-	# Keep the three rotation inputs in separate columns, above the RA/Dec rows.
+	# Keep the three rotation inputs aligned in separate columns, above RA/Dec.
 	var panel: Control = $Body/CometTab/Control/CometPanel
 	var origin := panel.position + Vector2(12, 4)
 	var available := panel.size.x - 48.0
@@ -375,12 +384,19 @@ func _layout_nucleus_parameters() -> void:
 		_place_control(field.get_node("SanitizedEdit"), Rect2(field.size.x - 60, 24, 60, 28))
 	var rotation_origin := origin + Vector2(radius_width + period_width + 24, 0)
 	var rotation_label: Label = $Body/CometTab/Control/NumRotationLabel
+	var rotation_edit: Control = $Body/CometTab/Control/NumRotationEdit
+	var rotation_edit_width := minf(60.0, rotations_width * 0.48)
+	rotation_label.text = "Rotations"
 	rotation_label.autowrap_mode = TextServer.AUTOWRAP_OFF
-	rotation_label.vertical_alignment = VERTICAL_ALIGNMENT_TOP
-	rotation_label.add_theme_font_size_override("font_size", 14)
-	_place_control(rotation_label, Rect2(rotation_origin, Vector2(rotations_width, 24)))
-	_place_control($Body/CometTab/Control/NumRotationEdit,
-		Rect2(rotation_origin + Vector2(0, 24), Vector2(rotations_width, 28)))
+	rotation_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	rotation_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	rotation_label.add_theme_font_size_override("font_size", 13)
+	_place_control(rotation_label, Rect2(
+		rotation_origin + Vector2(rotations_width - rotation_edit_width, 0),
+		Vector2(rotation_edit_width, 24)))
+	_place_control(rotation_edit, Rect2(
+		rotation_origin + Vector2(rotations_width - rotation_edit_width, 24),
+		Vector2(rotation_edit_width, 36)))
 
 	# Each following row reserves the full input height plus an seven-pixel gap.
 	# RA/Dec use an inline caption so their labels do not occupy the previous row.

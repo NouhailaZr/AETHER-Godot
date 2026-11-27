@@ -212,7 +212,6 @@ func _on_spawn_emitter_pressed() -> void:
 
 ## Opens the OS Native file explorer to save the current configuration in a file
 func _on_save_btn_pressed() -> void:
-	print(OS.get_data_dir())
 	if not Util.has_jpl_data():
 		Util.create_popup(
 			"JPL data not loaded",
@@ -502,7 +501,7 @@ func _on_help_node_btn_pressed() -> void:
 		node.visible = true
 
 func _on_navbar_tab_changed(tab: int) -> void:
-	var groups := ["settings_tab", "model_tab", "help_tab", "credits_tab"]
+	var groups := ["settings_tab", "model_tab", "application_tab", "help_tab", "credits_tab"]
 	for index in range(groups.size()):
 		for node in get_tree().get_nodes_in_group(groups[index]):
 			node.visible = index == tab
@@ -520,8 +519,10 @@ func _on_toggle_transparency_toggled(toggled_on: bool) -> void:
 	if $"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg".texture == null:
 		return
 	$/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg.visible = toggled_on
-	# check if overlay_img exists
-	sub_viewport_container.get_node("SubViewport").transparent_bg = toggled_on
+	# Keep the live 3D viewport opaque. SubViewportContainer uses additive
+	# compositing, so its black background contributes nothing over the CCD and
+	# particle edges do not pass through OpenGL's transparent alpha path.
+	sub_viewport_container.get_node("SubViewport").transparent_bg = false
 	sub_viewport_container.modulate.a = $SimTab/Control/TransparencySlider.value if toggled_on else 1.0
 
 func _on_toggle_nucleus_grid_btn_pressed() -> void:
@@ -668,6 +669,7 @@ func capture_overlays_with_alpha() -> Image:
 	var excluded_nodes: Array[CanvasItem] = [
 		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/SubViewportContainer",
 		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg",
+		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/CompositeBackground",
 	]
 	# The live NSV marker is regenerated at export resolution below. Excluding it
 	# from the screen capture prevents the marker from appearing twice.

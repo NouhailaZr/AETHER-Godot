@@ -1,4 +1,4 @@
-[gd_scene load_steps=63 format=3 uid="uid://bwt7dtbn7pn3c"]
+[gd_scene load_steps=64 format=3 uid="uid://bwt7dtbn7pn3c"]
 
 [ext_resource type="Script" uid="uid://bmle6k05e5fff" path="res://scripts/hud.gd" id="1_bd1nh"]
 [ext_resource type="Theme" uid="uid://ddjbtj4xmdtvx" path="res://scenes/ui/aether_theme.tres" id="2_7165f"]
@@ -38,6 +38,7 @@
 [ext_resource type="Script" uid="uid://cxp45je7onc6p" path="res://scripts/camera/mini_camera.gd" id="39_31vwi"]
 [ext_resource type="Script" uid="uid://du44y2jvbixa7" path="res://scripts/credits_page.gd" id="40_61n2p"]
 [ext_resource type="Script" uid="uid://b6hg4r8qq86mw" path="res://scripts/hud_editor_preview.gd" id="41_preview"]
+[ext_resource type="PackedScene" path="res://scenes/ui/application_settings.tscn" id="42_application"]
 
 [sub_resource type="StyleBoxEmpty" id="StyleBoxEmpty_2np2b"]
 
@@ -301,19 +302,26 @@ focus_mode = 0
 theme = ExtResource("2_7165f")
 metadata/_tab_index = 1
 
+[node name="Application" type="TabBar" parent="Body/ModelPanel/Navbar"]
+visible = false
+layout_mode = 2
+focus_mode = 0
+theme = ExtResource("2_7165f")
+metadata/_tab_index = 2
+
 [node name="Help" type="TabBar" parent="Body/ModelPanel/Navbar"]
 visible = false
 layout_mode = 2
 focus_mode = 0
 mouse_filter = 2
 theme = ExtResource("2_7165f")
-metadata/_tab_index = 2
+metadata/_tab_index = 3
 
 [node name="Credits" type="Control" parent="Body/ModelPanel/Navbar"]
 visible = false
 layout_mode = 2
 theme = ExtResource("2_7165f")
-metadata/_tab_index = 3
+metadata/_tab_index = 4
 
 [node name="TabButtons" type="Control" parent="Body"]
 z_index = 2
@@ -819,8 +827,8 @@ valid_zero = true
 
 [node name="Slider" parent="Body/CometTab/Control/EditCometIncl" index="0"]
 visible = false
-offset_left = 33129.3
-offset_right = 33289.3
+offset_left = 33782.7
+offset_right = 33942.7
 scale = Vector2(-1, 1)
 theme = ExtResource("2_7165f")
 min_value = -90.0
@@ -1717,7 +1725,7 @@ layout_mode = 1
 anchors_preset = 0
 anchor_right = 0.0
 anchor_bottom = 0.0
-offset_left = 360.039
+offset_left = 468.999
 offset_top = 192.0
 offset_right = 528.999
 offset_bottom = 228.0
@@ -1733,15 +1741,16 @@ higher_bound = -1.0
 [node name="NumRotationLabel" type="Label" parent="Body/CometTab/Control"]
 layout_mode = 1
 anchors_preset = -1
-offset_left = 360.039
-offset_top = 172.0
+offset_left = 468.999
+offset_top = 168.0
 offset_right = 528.999
-offset_bottom = 196.0
+offset_bottom = 192.0
 tooltip_text = "Number of rotations"
 mouse_filter = 0
 theme = ExtResource("2_7165f")
-theme_override_font_sizes/font_size = 14
-text = "Number rotations"
+theme_override_font_sizes/font_size = 13
+text = "Rotations"
+horizontal_alignment = 1
 metadata/_edit_use_anchors_ = true
 
 [node name="HoldStartTimer" type="Timer" parent="Body/CometTab"]
@@ -3947,6 +3956,11 @@ mouse_filter = 2
 theme = ExtResource("2_7165f")
 metadata/_edit_use_anchors_ = true
 
+[node name="CompositeBackground" type="ColorRect" parent="Viewport/Panel/CoordinateGrid/AspectRatioContainer"]
+layout_mode = 2
+mouse_filter = 2
+color = Color(0, 0, 0, 1)
+
 [node name="OverlayImg" type="TextureRect" parent="Viewport/Panel/CoordinateGrid/AspectRatioContainer"]
 modulate = Color(1, 1, 1, 0.447059)
 z_index = 1
@@ -3971,6 +3985,7 @@ metadata/_edit_use_anchors_ = true
 
 [node name="SubViewport" type="SubViewport" parent="Viewport/Panel/CoordinateGrid/AspectRatioContainer/SubViewportContainer" node_paths=PackedStringArray("_fr_camera", "_rot_camera") groups=["camera"]]
 handle_input_locally = false
+msaa_3d = 1
 size = Vector2i(2, 2)
 render_target_update_mode = 0
 script = ExtResource("34_fwc2o")
@@ -4180,6 +4195,8 @@ theme_override_font_sizes/font_size = 17
 text = "Nucleus Model"
 metadata/_edit_use_anchors_ = true
 
+[node name="ApplicationSettingsLayer" parent="." instance=ExtResource("42_application")]
+
 [node name="CreditsPageLayer" type="CanvasLayer" parent="."]
 layer = 20
 
@@ -4348,9 +4365,9 @@ metadata/_edit_use_anchors_ = true
 layer = 30
 
 [node name="SaveBtn" type="Button" parent="TopNavigationControls"]
-offset_left = 294.0
+offset_left = 396.0
 offset_top = 2.99982
-offset_right = 330.0
+offset_right = 432.0
 offset_bottom = 38.9998
 grow_horizontal = 2
 grow_vertical = 2
@@ -4364,9 +4381,9 @@ expand_icon = true
 metadata/_edit_use_anchors_ = true
 
 [node name="LoadBtn" type="Button" parent="TopNavigationControls"]
-offset_left = 338.0
+offset_left = 440.0
 offset_top = 2.99982
-offset_right = 374.0
+offset_right = 476.0
 offset_bottom = 38.9998
 tooltip_text = "Load a configuration from a file"
 focus_mode = 0
