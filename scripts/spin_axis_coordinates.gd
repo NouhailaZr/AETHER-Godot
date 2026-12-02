@@ -3,8 +3,8 @@ class_name SpinAxisCoordinates
 
 ## Converts the equatorial coordinates of the spin pole to its position angle
 ## and inclination relative to the sky plane at the target position.
-## PA is measured from celestial North towards East. Inclination is -90° on
-## the observer-facing line of sight, 0° in the sky plane and +90° away.
+## PA from celestial North towards East. Inclination: -90° = pole away from the
+## observer, 0° = sky plane, +90° = towards the observer.
 static func equatorial_to_sky(
 		pole_ra_deg: float,
 		pole_dec_deg: float,

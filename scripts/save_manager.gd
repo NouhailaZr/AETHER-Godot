@@ -36,18 +36,6 @@ func remember_file_directory(path: String) -> void:
 	preferences.set_value("files", "last_directory", directory)
 	preferences.save(PREFERENCES_PATH)
 
-func get_preference(section: String, key: String, default_value: Variant) -> Variant:
-	return preferences.get_value(section, key, default_value)
-
-func set_preference(section: String, key: String, value: Variant) -> void:
-	preferences.set_value(section, key, value)
-	preferences.save(PREFERENCES_PATH)
-
-func set_preferences(section: String, values: Dictionary) -> void:
-	for key in values:
-		preferences.set_value(section, key, values[key])
-	preferences.save(PREFERENCES_PATH)
-
 func get_default_directory() -> String:
 	var stored := str(preferences.get_value("files", "last_directory", ""))
 	if not stored.is_empty() and DirAccess.dir_exists_absolute(stored):

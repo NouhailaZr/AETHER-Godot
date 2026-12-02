@@ -1,5 +1,10 @@
 extends Camera3D
 
+func _ready() -> void:
+	# Top-view objects (layer 11) are not rendered: the nucleus stays as seen from Earth
+	cull_mask &= ~(1 << 10)
+	# Orbit trace (layer 12, orbit_trace.gd): only in the Earth view
+	cull_mask &= ~(1 << 11)
 
 func update_radius(value: float) -> void:
 	# 4 because radius*2 is the diameter, and the axis is 2 units long, so 4 in total

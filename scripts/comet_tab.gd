@@ -32,8 +32,8 @@ func load_data() -> void:
 	$Control/EditCometDir.set_value(float(SaveManager.config.get_value("comet", "direction", 0)))
 	var saved_alpha := float(SaveManager.config.get_value("comet", "alpha_p", 0))
 	var saved_delta := float(SaveManager.config.get_value("comet", "delta_p", 0))
-	$Control/AlphaPSanEdit.set_value(float(SaveManager.config.get_value("comet", "alpha_p", 0)))
-	$Control/DeltaPSanEdit.set_value(float(SaveManager.config.get_value("comet", "delta_p", 0)))
+	$Control/AlphaPSanEdit.set_value(saved_alpha)
+	$Control/DeltaPSanEdit.set_value(saved_delta)
 	# forza l'aggiornamento dei valori reali usati nei calcoli
 	get_tree().call_group("alpha_p", "update_alpha_p", saved_alpha)
 	get_tree().call_group("delta_p", "update_delta_p", saved_delta)

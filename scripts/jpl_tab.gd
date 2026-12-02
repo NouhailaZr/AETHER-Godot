@@ -11,6 +11,12 @@ const AETHER_THEME = preload("res://scripts/aether_theme.gd")
 @onready var loading_label: Label = $Control/LoadingLabel
 var http_request: HTTPRequest
 var http_request_name: HTTPRequest
+## Request of the heliocentric state vectors (comet and Earth) to Horizons
+var http_request_vec: HTTPRequest
+var _last_command: String = ""
+# true during the second search (orbit solutions of the chosen comet)
+var _searching_solution := false
+var _vec_queue: Array = [] ## queued jobs: [key in jpl_data, Horizons COMMAND, use UT]
 var start_date: Date
 var end_date: Date
 var step_size: float = 24.0
@@ -19,6 +25,14 @@ var observation_title: Label
 var results_title: Label
 var empty_results_label: Label
 var empty_results_overlay: CenterContainer
+var offline_checkbox: CheckBox ## offline mode: elements from res://data/AllCometEls.txt
+var offline_popup: PopupMenu ## selection menu when several comets match the offline query
+var manual_checkbox: CheckBox ## manual orbital elements, ephemeris computed by Astro
+var mpc_update_btn: Button ## downloads the updated MPC catalog for the offline mode
+var mpc_status_label: Label
+var _mpc_http: HTTPRequest
+var _offline_choices: Array = []
+var _offline_fallback := false
 
 func _filter_date_characters(_text: String, edit: LineEdit) -> void:
 	var filtered := ""
@@ -65,6 +79,9 @@ func _setup_date_inputs() -> void:
 		var hint: Label = $Control.get_node(prefix + "DateHint")
 		date_hints.append(hint)
 	_validate_dates(false)
+	# Step size in hours, also fractional (min 1 minute)
+	$Control/StepSizeSanEdit.set("no_decimal", false)
+	$Control/StepSizeSanEdit.set("lower_bound", 1.0 / 60.0)
 	_setup_settings_titles()
 	_layout_settings_screen()
 
@@ -254,9 +271,8 @@ var delta_p: float = 0.0
 var api_url := "https://ssd.jpl.nasa.gov/api/horizons.api"
 var api_url_designation := "https://ssd.jpl.nasa.gov/api/horizons_support.api"
 
-# Build the Horizons command as plain text; URI-encode it once with the other
-# query values in request_ephemeris(). A pre-encoded semicolon becomes %253B.
-const SC := ";"
+# url encode semicolon
+const SC := "%3B"
 
 # var quantities := "1,19,20,23"
 var quantities := "1,16,19,20,24,27,28,41,47"
@@ -312,6 +328,7 @@ var ec_qr_tp_compiled := ec_qr_tp_regex.compile("\\s*EC=\\s*([-+]?\\d*\\.\\d+)\\
 
 func _ready() -> void:
 	call_deferred("_setup_date_inputs")
+	call_deferred("_setup_offline_option")
 	get_viewport().size_changed.connect(func(): call_deferred("_layout_settings_screen"))
 	http_request = HTTPRequest.new()
 	add_child(http_request)
@@ -320,6 +337,10 @@ func _ready() -> void:
 	http_request_name = HTTPRequest.new()
 	add_child(http_request_name)
 	http_request_name.request_completed.connect(self._http_request_name_completed)
+
+	http_request_vec = HTTPRequest.new()
+	add_child(http_request_vec)
+	http_request_vec.request_completed.connect(self._http_request_vec_completed)
 	
 ## 1.Send search request to get designation ID
 func _on_search_btn_pressed() -> void:
@@ -332,10 +353,17 @@ func _on_search_btn_pressed() -> void:
 	if start_date == null:
 		Util.create_popup("Error", "Please select a valid start date.")
 		return
-	if step_size < 1.0:
-		Util.create_popup("Error", "Please select a valid step size of at least 1 hour.")
+	if step_size <= 0:
+		Util.create_popup("Error", "Please select a valid step size (greater than 0).")
 		return
 
+	Astro.target_name = query
+	if manual_checkbox != null and manual_checkbox.button_pressed:
+		load_manual_ephemeris(query)
+		return
+	if offline_checkbox != null and offline_checkbox.button_pressed:
+		load_offline_ephemeris(query, false)
+		return
 	get_designation_id(query)
 	
 
@@ -343,93 +371,159 @@ func _on_search_btn_pressed() -> void:
 func get_designation_id(comet_name: String) -> void:
 	_show_loading_label(true)
 	var url_request := "%s?sstr=%s&time-span=1&www=1" % [api_url_designation, comet_name.uri_encode()]
+	var tls_options := TLSOptions.client()
+	http_request_name.set_tls_options(tls_options)
 	var error := http_request_name.request(url_request)
-	if error != OK:
-		_show_loading_label(false)
-		Util.create_popup("Error", "Unable to start the JPL request: %s" % error_string(error))
+	var error_msg: String = ""
+	match error:
+		OK:
+			error_msg = "HTTP request sent successfully."
+		ERR_UNCONFIGURED:
+			_show_loading_label(false)
+			error_msg = "HTTPRequest node is not configured."
+		ERR_BUSY:
+			_show_loading_label(false)
+			error_msg = "HTTPRequest node is busy with another request."
+		ERR_INVALID_PARAMETER:
+			_show_loading_label(false)
+			error_msg = "Invalid parameter provided to HTTPRequest."
+		ERR_CANT_CONNECT:
+			_show_loading_label(false)
+			error_msg = "Cannot connect to the server."
+		_:
+			_show_loading_label(false)
+			error_msg = "Default error message."
+	print("HTTP Request Status: ", error_msg)
 
 ## 3.Handle designation ID response
 func _http_request_name_completed(_result: int, _response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	_show_loading_label(false)
-	# The Horizons support API deliberately uses HTTP 300 when a search has
-	# multiple valid orbit solutions. Its JSON list must still be presented.
+	var searching_solution := _searching_solution
+	_searching_solution = false
+	if _result != HTTPRequest.RESULT_SUCCESS:
+		# Horizons not reachable (no connection): offline mode
+		load_offline_ephemeris(Astro.target_name, true)
+		return
+	var json_parser := JSON.new()
+	var body_string := body.get_string_from_utf8()
+	json_parser.parse(body_string)
+	# print(json_parser.data)
 	if _response_code != 200 and _response_code != 300:
 		print("Error, response code: ", _response_code)
-		Util.create_popup("Error", _jpl_http_error(_response_code, body))
+		Util.create_popup("Error", "Errore in chiamata.\n")
 		return
-	var response := _parse_json_object(body)
-	if response.is_empty():
-		Util.create_popup("Error", "The JPL service returned an invalid response.")
+	if json_parser.data.has("error"):
+		Util.create_popup("Error", "Failed to retrieve designation ID:\n%s" % json_parser.data.error)
 		return
-	if response.has("error"):
-		Util.create_popup("Error", "Failed to retrieve designation ID:\n%s" % response["error"])
-		return
-	var result_count := int(response.get("count", 0))
-	if result_count == 0:
+	if json_parser.data.count == 0:
 		Util.create_popup("Error", "No designation ID found for the given name.")
 		return
 	# if count is 1, then there's no need to retrieve the designatn id
-	if result_count == 1:
-		var designation: Variant = response.get("data", {})
-		if not designation is Dictionary or not designation.has("id"):
-			Util.create_popup("Error", "The JPL designation response is incomplete.")
-			return
-		var des_id := str(designation["id"])
-		var command_parameter := "DES=" + str(des_id) + SC + "NOFRAG" + SC
-		request_ephemeris(command_parameter)
+	if json_parser.data.count == 1:
+		# one object (e.g. the second search of a comet with one orbit solution)
+		request_ephemeris(_designation_command(json_parser.data.data))
 		return
-	# else, show a popup to select the designation id
-	var raw_list: Array = response.get("list", [])
-	if raw_list.is_empty():
-		Util.create_popup("Error", "The JPL designation list is empty.")
-		return
-	# print(raw_list)
-	var designation_options: Array[Dictionary] = []
-	# convert raw_list to array of dictionaries through json
+	# else, show a popup to select the comet or its orbit solution
+	var raw_list: Array = json_parser.data.list
+	# entries with "orbit_id": orbit solutions -> "Select an orbit"
+	var solutions: Array[Dictionary] = []
 	for raw_item: Dictionary in raw_list:
-		designation_options.append(raw_item)
+		if str(raw_item.get("orbit_id", "")) != "":
+			solutions.append(raw_item)
+	if not solutions.is_empty():
+		_show_orbit_popup(solutions)
+		return
+	# Comets only (asteroids left out)
+	var comets: Array[Dictionary] = []
+	for raw_item: Dictionary in raw_list:
+		if _is_comet_name(str(raw_item.get("name", ""))):
+			comets.append(raw_item)
+	if comets.is_empty():
+		Util.create_popup("Error", "No comet found for the given name (only asteroids or other bodies).")
+		return
+	if searching_solution:
+		# Second search: records of the chosen comet
+		if comets.size() == 1:
+			request_ephemeris(_designation_command(comets[0]))
+		else:
+			_show_orbit_popup(comets)
+		return
+	if comets.size() == 1:
+		# one comet: search its designation to list its orbit solutions
+		_search_solutions(comets[0])
+		return
 	des_options_popup.clear()
-	des_options_popup.add_item("Select an orbit", 0)
+	# header id after the option ids (0..n-1), so that every id is unique
+	des_options_popup.add_item("Select a comet", comets.size())
 	des_options_popup.set_item_disabled(0, true)
 	des_options_popup.add_separator()
-	for i in range(designation_options.size()):
-		var option := designation_options[i]
-		var display_text := "%s " % [option.name]
-		des_options_popup.add_item(display_text)
-		var item_index := des_options_popup.item_count - 1
-		des_options_popup.set_item_metadata(item_index, {"id": option.id, "orbit_id": option.orbit_id})
+	for i in range(comets.size()):
+		des_options_popup.add_item("%s " % str(comets[i].get("name", "")), i)
+		# metadata (stored by item index: header and separator come first) = list entry
+		des_options_popup.set_item_metadata(des_options_popup.get_item_index(i), {"comet": comets[i]})
 	des_options_popup.popup_centered()
-	des_options_popup.popup()
+
+
+## Menu of the orbit solutions of one comet.
+func _show_orbit_popup(options: Array[Dictionary]) -> void:
+	des_options_popup.clear()
+	des_options_popup.add_item("Select an orbit", options.size())
+	des_options_popup.set_item_disabled(0, true)
+	des_options_popup.add_separator()
+	for i in range(options.size()):
+		var option := options[i]
+		var label := str(option.get("name", ""))
+		if str(option.get("orbit_id", "")) != "" and not label.contains(str(option["orbit_id"])):
+			label += "  (solution " + str(option["orbit_id"]) + ")"
+		des_options_popup.add_item(label + " ", i)
+		des_options_popup.set_item_metadata(des_options_popup.get_item_index(i), {"command": _designation_command(option)})
+	des_options_popup.popup_centered()
+
+
+## Second search: orbit solutions of the chosen comet.
+func _search_solutions(comet: Dictionary) -> void:
+	var designation := str(comet.get("pdes", comet.get("id", comet.get("name", ""))))
+	_searching_solution = true
+	get_designation_id(designation)
 
 
 ## 3B.Handle designation selection from popup
 func _on_design_options_popup_menu_id_pressed(id: int) -> void:
-	var item_index := des_options_popup.get_item_index(id)
-	if item_index < 0:
-		Util.create_popup("Error", "The selected JPL orbit is no longer available.")
+	var metadata: Variant = des_options_popup.get_item_metadata(des_options_popup.get_item_index(id))
+	if not (metadata is Dictionary):
 		return
-	var metadata: Variant = des_options_popup.get_item_metadata(item_index)
-	if not metadata is Dictionary or not metadata.has("id") or not metadata.has("orbit_id"):
-		Util.create_popup("Error", "The selected JPL orbit is invalid.")
-		return
-	var selected_option: Dictionary = metadata
-	var command_parameter := "DES=" + str(selected_option["id"]) + SC + "NOFRAG" + SC + "SOLN=" + str(selected_option["orbit_id"]) + SC
-	request_ephemeris(command_parameter)
-	# You can now use the selected_option (which contains the ID) for further processing.
+	if metadata.has("comet"):
+		_search_solutions(metadata["comet"])
+	else:
+		request_ephemeris(str(metadata["command"]))
+
+
+## True for a comet designation (1P/, C/, P/, D/, X/, I/, A/).
+func _is_comet_name(name_text: String) -> bool:
+	var comet_regex := RegEx.create_from_string("^\\s*(\\d+[PDI]|[PCDXIA])(-[A-Z]+)?/")
+	return comet_regex.search(name_text) != null
+
+
+## Horizons command for a list entry (SOLN= if orbit_id, otherwise CAP<year).
+func _designation_command(option: Dictionary) -> String:
+	var des_id := str(option.get("id", option.get("pdes", option.get("spkid", ""))))
+	if des_id == "":
+		push_warning("Designation list entry without id: " + str(option))
+	var command_parameter := "DES=" + des_id + SC + "NOFRAG" + SC
+	if str(option.get("orbit_id", "")) != "":
+		command_parameter += "SOLN=" + str(option["orbit_id"]) + SC
+	else:
+		# Last apparition before the year after the end date
+		var last_date: Date = end_date if end_date != null else start_date
+		command_parameter += "CAP<" + str(last_date.year() + 1) + SC
+	return command_parameter
 
 ## 4.Send ephemeris request. Command must be in the form of DES=designation_id;NOFRAG;SOLN=orbit_id; or DES=designation_id;
 func request_ephemeris(command_parameter: String) -> void:
-	if step_size < 1.0:
-		Util.create_popup("Error", "Please select a valid step size of at least 1 hour.")
-		return
 	_show_loading_label(true)
-	var url := _build_ephemeris_url(command_parameter)
-	var error := http_request.request(url)
-	if error != OK:
-		_show_loading_label(false)
-		Util.create_popup("Error", "Unable to start the JPL request: %s" % error_string(error))
-
-func _build_ephemeris_url(command_parameter: String) -> String:
+	_last_command = command_parameter
+	_vec_queue.clear()
+	http_request_vec.cancel_request()
 	var params := {
 			"format": "json",
 			"COMMAND": "'%s'" % [command_parameter],
@@ -438,6 +532,7 @@ func _build_ephemeris_url(command_parameter: String) -> String:
 			"EPHEM_TYPE": "OBSERVER",
 			"CENTER": "'500@399'", # Geocentric (Observatory at the center of Earth)
 			
+			"STEP_SIZE": _horizons_step_size(),
 			"ANG_FORMAT": "DEG",
 			"QUANTITIES": "'%s'" % quantities
 		}
@@ -446,44 +541,82 @@ func _build_ephemeris_url(command_parameter: String) -> String:
 	else:
 		params["START_TIME"] = "'%s 00:00'" % start_date.date("YYYY-MM-DD")
 		params["STOP_TIME"] = "'%s 00:00'" % end_date.date("YYYY-MM-DD")
-		params["STEP_SIZE"] = "'%sh'" % int(step_size)
 		# Construct the query string from the parameters
 	var query_string := ""
 	for key: String in params.keys():
 		if query_string != "":
 			query_string += "&"
-		query_string += "%s=%s" % [key, str(params[key]).uri_encode()]
-	return "{api_url}?{query_string}".format({"api_url": api_url, "query_string": query_string})
+		query_string += "%s=%s" % [key, params[key]]
+	var url := "{api_url}?{query_string}".format({"api_url": api_url, "query_string": query_string})
+	# Encode spaces (otherwise HTTP 400)
+	url = url.replace(" ", "%20").replace("<", "%3C")
+	# make a post instead of get
+	#
+
+	# print("API URL:")
+	print("Request URL: ", url)
+	var tls_options := TLSOptions.client()
+	http_request.set_tls_options(tls_options)
+	var error := http_request.request(url)
+	var error_msg: String = ""
+	match error:
+		OK:
+			error_msg = "HTTP request sent successfully."
+		ERR_UNCONFIGURED:
+			_show_loading_label(false)
+			error_msg = "HTTPRequest node is not configured."
+		ERR_BUSY:
+			_show_loading_label(false)
+			error_msg = "HTTPRequest node is busy with another request."
+		ERR_INVALID_PARAMETER:
+			_show_loading_label(false)
+			error_msg = "Invalid parameter provided to HTTPRequest."
+		ERR_CANT_CONNECT:
+			_show_loading_label(false)
+			error_msg = "Cannot connect to the server."
+		_:
+			_show_loading_label(false)
+			error_msg = "Default error message."
+	print("HTTP Request Status: ", error_msg)
+	# Util.create_popup("Request Status", error_msg)
+	if error != OK:
+		push_error("An error occurred in the HTTP request.")
 
 ## 5.Handle ephemeris response
 func _http_request_completed(result: int, _response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
 	_show_loading_label(false)
-	if _response_code < 200 or _response_code >= 300:
-		Util.create_popup("Error", _jpl_http_error(_response_code, body))
-		return
-	var data := _parse_json_object(body)
-	if data.is_empty():
-		Util.create_popup("Error", "The JPL service returned an invalid response.")
-		return
-	if data.has("error"):
-		push_error("JPL error: %s" % data["error"])
-		Util.create_popup("Error", "Failed to retrieve ephemeris data:\n%s" % data["error"])
-		return
-	if not data.has("result"):
-		Util.create_popup("Error", "The JPL ephemeris response is incomplete.")
-		return
-	var result_text := str(data["result"])
-	if not result_text.contains("$$SOE") or not result_text.contains("$$EOE"):
-		Util.create_popup("JPL did not return ephemeris data", _jpl_result_message(result_text))
-		return
-	var eph_tmp := parse_ephemeris(result_text)
-	if eph_tmp == "":
-		Util.create_popup("Error", "Failed to parse ephemeris data. One or more fields may be wrong.")
+	if result != HTTPRequest.RESULT_SUCCESS:
+		# connection lost during the request: offline mode
+		load_offline_ephemeris(Astro.target_name, true)
 		return
 	var json_parser := JSON.new()
-	if json_parser.parse(eph_tmp) != OK or not json_parser.data is Dictionary:
-		Util.create_popup("Error", "AETHER could not decode the parsed ephemeris data.")
+	var body_string := body.get_string_from_utf8()
+	json_parser.parse(body_string)
+	# print("JSON\n")
+	# print(body_string)
+	# Util.create_popup("Data Loaded", body_string)
+	# No JSON data: message instead of an error
+	if not (json_parser.data is Dictionary) or (_response_code != 200 and not json_parser.data.has("error")):
+		push_error("Horizons answered HTTP %d without ephemeris data." % _response_code)
+		Util.create_popup("Error", "Horizons did not return ephemeris data (HTTP %d).\nPlease check the target name and the dates, or try again later." % _response_code)
 		return
+	if _response_code != 200 or json_parser.data.has("error"):
+		push_error("Error: %s" % json_parser.data.error)
+		Util.create_popup("Error", "Failed to retrieve ephemeris data:\n%s" % json_parser.data.error)
+		return
+
+	var data: Variant = json_parser.data
+	var eph_tmp := parse_ephemeris(data.result)
+	if eph_tmp == "":
+		push_error("Failed to parse ephemeris data.")
+		# Horizons' own text (e.g. a list of matching objects) helps to understand why
+		var horizons_text := str(data.result).strip_edges()
+		print("Horizons answer without ephemeris:\n", horizons_text)
+		Util.create_popup("Error", "Failed to parse ephemeris data. One or more fields may be wrong.\n\nHorizons answered:\n" + horizons_text.right(600))
+		return
+	json_parser.parse(eph_tmp)
+	#print("Json:\n")
+	#print(json_parser.data)
 	var ephemeris_data: Variant = json_parser.data
 
 	$Control/ECLineEdit.text = str(ephemeris_data.ec)
@@ -494,41 +627,335 @@ func _http_request_completed(result: int, _response_code: int, _headers: PackedS
 	$Control/INLineEdit.text = str(ephemeris_data.inc)
 	clear_container()
 	populate_container(ephemeris_data.data)
+	_request_state_vectors()
 
-func _parse_json_object(body: PackedByteArray) -> Dictionary:
-	var json_parser := JSON.new()
-	if json_parser.parse(body.get_string_from_utf8()) != OK:
-		return {}
-	return json_parser.data if json_parser.data is Dictionary else {}
 
-func _jpl_http_error(code: int, body: PackedByteArray) -> String:
-	var response := _parse_json_object(body)
-	var detail := str(response.get("error", "")).strip_edges()
-	if detail.is_empty():
-		detail = str(response.get("message", "")).strip_edges()
-	if detail.is_empty():
-		detail = body.get_string_from_utf8().strip_edges()
-	if detail.is_empty():
-		return "The JPL service returned HTTP status %d." % code
-	return "The JPL service returned HTTP status %d:\n%s" % [code, detail.left(1200)]
+#region State vectors (Astro)
+## 6. Asks Horizons for the state vectors of comet and Earth (Kepler if it fails).
+func _request_state_vectors() -> void:
+	if _last_command == "" or Util.jpl_data == null or Util.jpl_data.size() == 0:
+		return
+	# third field: true = UT epochs, false = TDB corrected with Delta-T
+	_vec_queue = [["comet_state", _last_command, true], ["earth_state", "399", true]]
+	_request_next_state_vectors()
 
-func _jpl_result_message(result_text: String) -> String:
-	# Horizons may report a valid HTTP response while declining to generate a
-	# table. Show its explanation instead of treating the missing marker as a
-	# parser failure.
-	var lines := result_text.split("\n")
-	var useful: Array[String] = []
-	for line in lines:
-		var trimmed := line.strip_edges()
-		if trimmed.is_empty() or trimmed.begins_with("***") or trimmed.begins_with("Ephemeris / API_USER"):
-			continue
-		var lower := trimmed.to_lower()
-		if "error" in lower or "no ephemeris" in lower or "cannot" in lower or "invalid" in lower or "no matches" in lower or "outside" in lower or "exceed" in lower or "time span" in lower:
-			useful.append(trimmed)
-	if useful.is_empty():
-		return "The response contained no ephemeris table. Check the selected orbit, dates and time step, then retry.\n\nJPL response:\n" + result_text.strip_edges().right(900)
-	return "The response contained no ephemeris table:\n" + "\n".join(useful).left(1200)
+func _request_next_state_vectors() -> void:
+	if _vec_queue.is_empty():
+		_on_state_vectors_ready()
+		return
+	var job: Array = _vec_queue[0]
+	var params := {
+		"format": "json",
+		"COMMAND": "'%s'" % job[1],
+		"OBJ_DATA": "NO",
+		"MAKE_EPHEM": "YES",
+		"EPHEM_TYPE": "VECTORS",
+		"CENTER": "'500@10'", # Sun centre
+		"REF_PLANE": "ECLIPTIC",
+		"REF_SYSTEM": "ICRF",
+		"OUT_UNITS": "AU-D",
+		"VEC_TABLE": "2", # position and velocity
+		"VEC_CORR": "NONE", # geometric states: Astro applies the light-time correction
+		"VEC_LABELS": "NO",
+		"CSV_FORMAT": "YES",
+	}
+	# UT on the start date only (Horizons accepts it only there)
+	var start_str := start_date.date("YYYY-MM-DD")
+	var ut := " UT" if bool(job[2]) else ""
+	params["START_TIME"] = "'%s 00:00%s'" % [start_str, ut]
+	if end_date == null or end_date.date("YYYY-MM-DD") == start_str:
+		params["STOP_TIME"] = "'%s 00:01'" % start_str
+		params["STEP_SIZE"] = "'1'"
+	else:
+		params["STOP_TIME"] = "'%s 00:00'" % end_date.date("YYYY-MM-DD")
+		params["STEP_SIZE"] = _horizons_step_size()
+	var query_string := ""
+	for key: String in params.keys():
+		if query_string != "":
+			query_string += "&"
+		query_string += "%s=%s" % [key, params[key]]
+	var url := ("%s?%s" % [api_url, query_string]).replace(" ", "%20").replace("<", "%3C")
+	http_request_vec.set_tls_options(TLSOptions.client())
+	var error := http_request_vec.request(url)
+	if error != OK:
+		push_warning("State vectors: request not sent (error %d). Using Keplerian propagation." % error)
+		_vec_queue.clear()
+		_on_state_vectors_ready()
 
+func _http_request_vec_completed(_result: int, response_code: int, _headers: PackedStringArray, body: PackedByteArray) -> void:
+	if _vec_queue.is_empty():
+		return # answer to a previous search, ignored
+	var job: Array = _vec_queue.pop_front()
+	var json := JSON.new()
+	var parsed: bool = json.parse(body.get_string_from_utf8()) == OK and json.data is Dictionary
+	var result_text: String = str(json.data.get("result", "")) if parsed else ""
+	var rows: Array = Astro.parse_vectors_csv(result_text) if parsed else []
+	if response_code != 200 or not parsed or json.data.has("error") or rows.size() < Util.jpl_data.size():
+		var reason: String = str(json.data.get("error", "")) if parsed else "non-JSON answer"
+		if reason == "":
+			reason = "%d rows instead of %d" % [rows.size(), Util.jpl_data.size()]
+		if bool(job[2]):
+			# retry without the UT suffix (TDB epochs), corrected with Delta-T
+			push_warning("State vectors (%s): HTTP %d - %s. Retrying with TDB epochs." % [job[0], response_code, reason])
+			_vec_queue.push_front([job[0], job[1], false])
+			_request_next_state_vectors()
+		else:
+			push_warning("State vectors (%s) not available (%s): using Keplerian propagation." % [job[0], reason])
+			_vec_queue.clear()
+			_on_state_vectors_ready()
+		return
+	for i in range(Util.jpl_data.size()):
+		var state: Array = rows[i]
+		if not bool(job[2]):
+			var jd := Astro.date_to_jd(str(Util.jpl_data[i]["date"]), str(Util.jpl_data[i]["time"]))
+			state = Astro.shift_state_tdb_to_ut(state, jd)
+		Util.jpl_data[i][job[0]] = state
+	_request_next_state_vectors()
+
+## Vectors ready (or missing): notifies the "state_vectors_listener" group.
+func _on_state_vectors_ready() -> void:
+	Astro.validate_against_jpl()
+	get_tree().call_group("state_vectors_listener", "on_state_vectors_ready")
+#endregion
+
+#region Offline mode (OfflineCatalog)
+func _setup_offline_option() -> void:
+	if offline_checkbox != null:
+		return
+	offline_checkbox = CheckBox.new()
+	offline_checkbox.name = "OfflineCheckBox"
+	offline_checkbox.text = "Offline"
+	offline_checkbox.focus_mode = Control.FOCUS_NONE
+	offline_checkbox.tooltip_text = "Compute the ephemeris without internet, from the MPC orbital elements in\nres://data/AllCometEls.txt (two-body orbit: accurate near the epoch of the elements).\nUsed automatically when JPL Horizons cannot be reached."
+	$Control.add_child(offline_checkbox)
+	# same look as the Horizons designation menu, without its signal connections
+	offline_popup = des_options_popup.duplicate(DUPLICATE_GROUPS | DUPLICATE_SCRIPTS) as PopupMenu
+	offline_popup.name = "OfflineOptionsPopupMenu"
+	offline_popup.id_pressed.connect(_on_offline_popup_id_pressed)
+	$Control.add_child(offline_popup)
+	manual_checkbox = CheckBox.new()
+	manual_checkbox.name = "ManualElementsCheckBox"
+	manual_checkbox.text = "Manual orbital elements"
+	manual_checkbox.focus_mode = Control.FOCUS_NONE
+	manual_checkbox.tooltip_text = "Type the orbital elements in the Orbital Elements panel (e.g. an older orbit,\na new or a virtual comet): the search computes the ephemeris from them,\nwithout JPL Horizons. TP can be a Julian day (TT) or a date YYYY-MM-DD.ddd."
+	manual_checkbox.toggled.connect(_on_manual_checkbox_toggled)
+	$Control.add_child(manual_checkbox)
+	mpc_update_btn = Button.new()
+	mpc_update_btn.name = "MPCUpdateBtn"
+	mpc_update_btn.text = "Update MPC catalog"
+	mpc_update_btn.focus_mode = Control.FOCUS_NONE
+	mpc_update_btn.tooltip_text = "Downloads the latest comet orbital elements from the Minor Planet Center\n(%s)\nand keeps them on this computer for the offline mode." % OfflineCatalog.MPC_URL
+	mpc_update_btn.pressed.connect(_on_mpc_update_pressed)
+	$Control.add_child(mpc_update_btn)
+	mpc_status_label = Label.new()
+	mpc_status_label.name = "MPCStatusLabel"
+	mpc_status_label.add_theme_font_size_override("font_size", 13)
+	mpc_status_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	mpc_status_label.text = "Catalog: " + OfflineCatalog.current_description()
+	$Control.add_child(mpc_status_label)
+	_mpc_http = HTTPRequest.new()
+	_mpc_http.timeout = 120.0
+	_mpc_http.request_completed.connect(_on_mpc_download_completed)
+	add_child(_mpc_http)
+	get_viewport().size_changed.connect(func() -> void: call_deferred("_place_offline_option"))
+	call_deferred("_place_offline_option")
+
+
+## Puts the Offline checkbox below the Table Settings panel (free space).
+func _place_offline_option() -> void:
+	if offline_checkbox == null:
+		return
+	var panel: Control = $Control/TableSettingsPanel
+	offline_checkbox.position = Vector2(panel.position.x + 16.0, panel.position.y + panel.size.y + 12.0)
+	offline_checkbox.size = Vector2(panel.size.x - 32.0, 32.0)
+	if manual_checkbox != null:
+		manual_checkbox.position = offline_checkbox.position + Vector2(0.0, 34.0)
+		manual_checkbox.size = offline_checkbox.size
+	if mpc_update_btn != null:
+		mpc_update_btn.position = offline_checkbox.position + Vector2(0.0, 72.0)
+		mpc_update_btn.size = Vector2(170.0, 30.0)
+		mpc_status_label.position = mpc_update_btn.position + Vector2(180.0, 0.0)
+		mpc_status_label.size = Vector2(maxf(offline_checkbox.size.x - 180.0, 80.0), 30.0)
+
+
+## Ephemeris from the offline catalog (fallback = Horizons not reachable).
+func load_offline_ephemeris(query: String, fallback: bool) -> void:
+	var found := OfflineCatalog.find(query)
+	if found.has("error"):
+		var prefix := "JPL Horizons cannot be reached and the offline search failed:\n" if fallback else ""
+		Util.create_popup("Error", prefix + str(found["error"]))
+		return
+	if found.has("choices"):
+		_show_offline_choices(found["choices"], fallback)
+		return
+	_load_offline_entry(found, fallback)
+
+
+## Several comets match the query: lets the user pick one from a menu.
+func _show_offline_choices(choices: Array, fallback: bool) -> void:
+	_offline_choices = choices
+	_offline_fallback = fallback
+	offline_popup.clear()
+	offline_popup.add_item("Select a comet", choices.size())
+	offline_popup.set_item_disabled(0, true)
+	offline_popup.add_separator()
+	for i in range(choices.size()):
+		offline_popup.add_item(str(choices[i]["name"]), i)
+	offline_popup.popup_centered()
+
+
+func _on_offline_popup_id_pressed(id: int) -> void:
+	if id < 0 or id >= _offline_choices.size():
+		return
+	Astro.target_name = str(_offline_choices[id]["designation"])
+	search_bar.text = str(_offline_choices[id]["name"])
+	_load_offline_entry(_offline_choices[id], _offline_fallback)
+
+
+func _load_offline_entry(el: Dictionary, fallback: bool, source := "Offline ephemeris") -> void:
+	var jd_list := _offline_dates()
+	if jd_list.is_empty():
+		Util.create_popup("Error", "Please select a valid date range.")
+		return
+	# stop any pending Horizons request, so it cannot overwrite the offline data
+	_last_command = ""
+	_vec_queue.clear()
+	http_request_vec.cancel_request()
+	Util.ec = el["e"]
+	Util.qr = el["q"]
+	Util.tp = el["tp"]
+	Util.om = el["om"]
+	Util.w = el["w"]
+	Util.incl = el["incl"]
+	$Control/ECLineEdit.text = str(el["e"])
+	$Control/QRLineEdit.text = str(el["q"])
+	$Control/TPLineEdit.text = "%.6f" % el["tp"]
+	$Control/OMLineEdit.text = str(el["om"])
+	$Control/WLineEdit.text = str(el["w"])
+	$Control/INLineEdit.text = str(el["incl"])
+	clear_container()
+	populate_container(OfflineCatalog.build_ephemeris(el, jd_list))
+	var years := OfflineCatalog.days_from_epoch(el, jd_list) / 365.25
+	print("%s: %s, %d rows, elements epoch %s (%.1f years from the dates)" % [source, el["name"], jd_list.size(), el["epoch_text"], years])
+	var message := ""
+	if fallback:
+		message += "JPL Horizons cannot be reached: offline ephemeris computed from the MPC elements.\n\n"
+	if years * 365.25 > OfflineCatalog.EPOCH_WARNING_DAYS:
+		message += "%s\nThe orbital elements refer to %s, %.1f years from the selected dates.\nThe offline orbit ignores planetary perturbations, so far from the epoch\nthe position can be wrong (up to tenths of AU for periodic comets).\nUse JPL Horizons for accurate results." % [el["name"], el["epoch_text"], years]
+	if message != "":
+		Util.create_popup("Offline mode", message)
+	# the rows already hold the state vectors
+	get_tree().call_group("state_vectors_listener", "on_state_vectors_ready")
+
+
+## MPC catalog download: replaces the copy only if valid.
+const MPC_DOWNLOAD_TMP := "user://AllCometEls.download"
+
+func _on_mpc_update_pressed() -> void:
+	mpc_update_btn.disabled = true
+	mpc_status_label.text = "Downloading..."
+	_mpc_http.download_file = MPC_DOWNLOAD_TMP
+	var error := _mpc_http.request(OfflineCatalog.MPC_URL)
+	if error != OK:
+		_mpc_update_failed("the request could not be sent (error %d)." % error)
+
+
+func _on_mpc_download_completed(result: int, response_code: int, _headers: PackedStringArray, _body: PackedByteArray) -> void:
+	if result != HTTPRequest.RESULT_SUCCESS or response_code != 200:
+		_mpc_update_failed("no connection or server error (result %d, HTTP %d)." % [result, response_code])
+		return
+	var entries := OfflineCatalog.parse_file(MPC_DOWNLOAD_TMP)
+	if entries.size() < 100:
+		_mpc_update_failed("the downloaded file is not a valid MPC catalog.")
+		return
+	var dir := DirAccess.open("user://")
+	if dir.file_exists(OfflineCatalog.DOWNLOADED_PATH.get_file()):
+		dir.remove(OfflineCatalog.DOWNLOADED_PATH.get_file())
+	if dir.rename(MPC_DOWNLOAD_TMP.get_file(), OfflineCatalog.DOWNLOADED_PATH.get_file()) != OK:
+		_mpc_update_failed("the file could not be saved.")
+		return
+	OfflineCatalog.reload()
+	mpc_update_btn.disabled = false
+	mpc_status_label.text = "Catalog: " + OfflineCatalog.current_description()
+	print("MPC catalog updated: %d comets, saved in %s" % [entries.size(), ProjectSettings.globalize_path(OfflineCatalog.DOWNLOADED_PATH)])
+	Util.create_popup("MPC catalog", "Catalog updated: %d comets.\nIt is used by the offline mode, also without internet." % entries.size())
+
+
+func _mpc_update_failed(reason: String) -> void:
+	if FileAccess.file_exists(MPC_DOWNLOAD_TMP):
+		DirAccess.remove_absolute(MPC_DOWNLOAD_TMP)
+	mpc_update_btn.disabled = false
+	mpc_status_label.text = "Catalog: " + OfflineCatalog.current_description()
+	Util.create_popup("MPC catalog", "Update failed: %s\nThe previous catalog (%s) is still used." % [reason, OfflineCatalog.current_description()])
+
+
+## Orbital Elements editable only with manual elements.
+func _on_manual_checkbox_toggled(pressed: bool) -> void:
+	for edit: LineEdit in [$Control/ECLineEdit, $Control/QRLineEdit, $Control/TPLineEdit,
+			$Control/OMLineEdit, $Control/WLineEdit, $Control/INLineEdit]:
+		edit.editable = pressed
+		edit.focus_mode = Control.FOCUS_ALL if pressed else Control.FOCUS_NONE
+
+
+## Ephemeris from the orbital elements typed in the Orbital Elements panel.
+func load_manual_ephemeris(query: String) -> void:
+	var values := {}
+	var errors := PackedStringArray()
+	for field: Array in [["e", $Control/ECLineEdit, "EC (e)"], ["q", $Control/QRLineEdit, "QR (AU)"],
+			["om", $Control/OMLineEdit, "OM (deg)"], ["w", $Control/WLineEdit, "W (deg)"],
+			["incl", $Control/INLineEdit, "IN (deg)"]]:
+		var text := (field[1] as LineEdit).text.strip_edges()
+		if text.is_valid_float():
+			values[field[0]] = float(text)
+		else:
+			errors.append("%s is not a number" % field[2])
+	var tp := _parse_perihelion_time($Control/TPLineEdit.text.strip_edges())
+	if is_nan(tp):
+		errors.append("TP must be a Julian day or a date YYYY-MM-DD.ddd")
+	if errors.is_empty():
+		if values["e"] < 0.0:
+			errors.append("EC must be >= 0")
+		if values["q"] <= 0.0:
+			errors.append("QR must be > 0")
+		if values["incl"] < 0.0 or values["incl"] > 180.0:
+			errors.append("IN must be between 0 and 180 deg")
+	if not errors.is_empty():
+		Util.create_popup("Error", "Manual orbital elements:\n" + "\n".join(errors))
+		return
+	var el := {
+		"name": query, "designation": query,
+		"e": values["e"], "q": values["q"], "tp": tp,
+		"om": values["om"], "w": values["w"], "incl": values["incl"],
+		"epoch": NAN, "epoch_str": "", "epoch_text": "manual",
+	}
+	_load_offline_entry(el, false, "Manual elements")
+
+
+## Perihelion time: JD (TT) or YYYY-MM-DD.ddd; NAN if not valid.
+func _parse_perihelion_time(text: String) -> float:
+	if text.is_valid_float():
+		return float(text)
+	var parts := text.split("-")
+	if parts.size() == 3 and parts[0].is_valid_int() and parts[1].is_valid_int() and parts[2].is_valid_float():
+		return Astro.calendar_to_jd(int(parts[0]), int(parts[1]), float(parts[2]))
+	return NAN
+
+
+## Dates of the search panel as Julian days (UT, 00:00 + step size), like Horizons.
+func _offline_dates() -> PackedFloat64Array:
+	var jd_list := PackedFloat64Array()
+	if start_date == null:
+		return jd_list
+	var jd0 := Astro.calendar_to_jd(start_date.year(), start_date.month(), start_date.day())
+	var jd1 := jd0
+	if end_date != null:
+		jd1 = Astro.calendar_to_jd(end_date.year(), end_date.month(), end_date.day())
+	var step := maxf(step_size, 1.0 / 60.0) / 24.0 # same step as Horizons (hours -> days)
+	var n := mini(int(floor((jd1 - jd0) / step + 1e-6)) + 1, 20000)
+	for i in range(n):
+		jd_list.append(jd0 + i * step)
+	return jd_list
+#endregion
 
 func parse_ephemeris(data: String) -> String:
 	var data_start_marker := "$$SOE"
@@ -595,7 +1022,7 @@ func parse_ephemeris(data: String) -> String:
 	Util.incl = float(inc)
 
 	# extracting each column, line by line, using regex
-	var json_text := "{\"ec\": %s, \"qr\": %s, \"tp\": %s, \"om\": %s, \"w\": %s, \"inc\": %s, \"data\": [" % [Util.ec, Util.qr, Util.tp, Util.om, Util.w, Util.incl]
+	var rows: Array = []
 	for index in range(len(eph_lines)):
 		var line := eph_lines[index]
 		# print(line)
@@ -624,13 +1051,10 @@ func parse_ephemeris(data: String) -> String:
 		"sky_motion": result.get_string(16),
 		"sky_motion_pa": result.get_string(17)
 		}
-		# print(entry)
-
-		json_text += JSON.stringify(entry)
-		if index < len(eph_lines) - 1:
-			json_text += ","
-	json_text += "]}"
-	return json_text
+		rows.append(entry)
+	# built as a Dictionary: a line skipped above cannot leave an invalid JSON
+	return JSON.stringify({"ec": Util.ec, "qr": Util.qr, "tp": Util.tp, "om": Util.om,
+		"w": Util.w, "inc": Util.incl, "data": rows}, "", true, true) # full precision (TP in JD)
 
 # Clear the container before populating it with new data.
 func clear_container() -> void:
@@ -690,11 +1114,7 @@ func populate_container(data: Variant) -> void:
 	Util.psamv = float(data[0].get("psamv", data[0].get("sky_motion_pa", 0.0)))
 	Util.sky_motion_pa = float(data[0].get("sky_motion_pa", Util.psamv))
 	
-	var date_str: String = str(data[0]["date"])
-	var time_str: String = str(data[0]["time"])
-	# only the first 2 digits
-	time_str = time_str.substr(0, 2)
-	get_tree().call_group("switch_date", "switch_date_set_date", date_str + " " + time_str + ":00", true)
+	get_tree().call_group("switch_date", "switch_date_set_date", Util.row_date_string(0), true)
 	# print(data)
 	var column_width := maxf(150.0, (scroll_container.size.x - 20.0) / HEADER.size())
 	var header_panel := PanelContainer.new()
@@ -752,8 +1172,16 @@ func _on_end_calendar_btn_date_selected(date_obj: Date) -> void:
 
 
 func update_step_size(value: float) -> void:
-	step_size = value
-	# print("Step size updated to: ", step_size)
+	# hours, rounded to whole minutes (at least one minute)
+	step_size = maxf(roundf(value * 60.0), 1.0) / 60.0
+
+## Horizons STEP_SIZE: 'Nh' or 'Nm' (0.5 h -> '30m').
+func _horizons_step_size() -> String:
+	var minutes := maxi(roundi(step_size * 60.0), 1)
+	if minutes % 60 == 0:
+		@warning_ignore("integer_division")
+		return "'%dh'" % (minutes / 60)
+	return "'%dm'" % minutes
 
 
 func _on_clear_start_date_btn_pressed() -> void:

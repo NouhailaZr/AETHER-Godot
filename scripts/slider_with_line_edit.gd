@@ -32,7 +32,6 @@ func _ready() -> void:
 	prev_value = line_edit.text
 	if resize_type == "alpha_p" or resize_type == "delta_p":
 		slider.scrollable = false
-	if resize_type == "alpha_p" or resize_type == "delta_p":
 		slider.drag_ended.connect(_on_slider_drag_ended)
 	$Label.text = label
 	if Engine.is_editor_hint():

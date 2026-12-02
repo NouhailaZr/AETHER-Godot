@@ -26,22 +26,10 @@ func _ready() -> void:
 	brightness_slider.value_changed.connect(_on_display_adjustment_changed)
 	contrast_slider.value_changed.connect(_on_display_adjustment_changed)
 	_setup_display_adjustment_material()
-	_setup_live_compositor()
 	_update_opacity_labels()
 	$Control/CCDImagePanel.resized.connect(_layout_opacity_controls)
 	get_viewport().size_changed.connect(func(): call_deferred("_layout_opacity_controls"))
 	call_deferred("_layout_opacity_controls")
-
-func _setup_live_compositor() -> void:
-	# Render the 3D viewport against solid black, then add its RGB result over
-	# the CCD layer. Rendering particles into a transparent OpenGL viewport can
-	# expose the alpha coverage pattern when it is composited over an image.
-	# Resolving them against black first preserves their smooth on-screen shape.
-	var viewport := sub_viewport_container.get_node("SubViewport") as SubViewport
-	viewport.transparent_bg = false
-	var compositor_material := CanvasItemMaterial.new()
-	compositor_material.blend_mode = CanvasItemMaterial.BLEND_MODE_ADD
-	sub_viewport_container.material = compositor_material
 
 func _layout_opacity_controls() -> void:
 	var panel: Control = $Control/CCDImagePanel
@@ -138,8 +126,6 @@ func load_data() -> void:
 	$Control/KmScaleEdit.set_value(float(SaveManager.config.get_value("simulation", "scale", 0)))
 
 
-func _on_overlay_img_chosen() -> void:
-	pass
 # shows the navbar.file_explorer
 func _on_overlay_img_picker_btn_pressed() -> void:
 	file_explorer.file_mode = FileDialog.FILE_MODE_OPEN_FILE
@@ -164,9 +150,7 @@ func _on_file_explorer_file_selected(path: String) -> void:
 	# # transparency_label.visible = true
 	# transparency_slider.visible = true
 
-	# The live compositor keeps the 3D viewport opaque. Its additive material
-	# makes black transparent in the final composition without alpha dithering.
-	sub_viewport_container.get_node("SubViewport").transparent_bg = false
+	sub_viewport_container.get_node("SubViewport").transparent_bg = true
 
 	overlay_img.visible = true
 	$Control/ToggleTransparency.set_pressed_no_signal(true)
@@ -192,9 +176,6 @@ func load_texture(path: String) -> bool:
 		return false
 	overlay_img.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
 	overlay_img.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_CENTERED
-	# Keep the CCD at its original resolution. Linear sampling is sufficient;
-	# the checker artefact came from transparent 3D compositing, not the image.
-	overlay_img.texture_filter = CanvasItem.TEXTURE_FILTER_LINEAR
 	overlay_img.texture = ImageTexture.create_from_image(img)
 	overlay_img.modulate.a = image_opacity_slider.value
 	# The square model view represents the longest image side; padding preserves pixel scale.

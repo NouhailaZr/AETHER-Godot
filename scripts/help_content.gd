@@ -143,7 +143,7 @@ Inserisci il raggio del nucleo in chilometri, il periodo di rotazione in ore e i
 L'orientamento dell'asse può essere definito in due modi:
 
 1. Inserisci le coordinate equatoriali RA e Dec in gradi decimali; AETHER calcola position angle e inclinazione dell'asse rispetto al piano del cielo.
-2. Inserisci manualmente Spin Axis PA e Spin Axis Inclination; usando la posizione della cometa nelle effemeridi della data corrente, AETHER calcola RA e Dec. Il PA è misurato dal Nord verso Est; l'inclinazione vale 0° sul piano del cielo, −90° verso l'osservatore e +90° nella direzione opposta.
+2. Inserisci manualmente Spin Axis PA e Spin Axis Inclination; usando la posizione della cometa nelle effemeridi della data corrente, AETHER calcola RA e Dec. Il PA è misurato dal Nord verso Est; l'inclinazione vale 0° sul piano del cielo, −90° quando il polo punta lontano dall'osservatore (lungo la linea di vista) e +90° quando punta verso l'osservatore.
 
 In entrambi i casi vengono calcolate le coordinate eclittiche λ e β e le coordinate orbitali Φ e I.""",
 
@@ -305,7 +305,7 @@ Enter the nucleus radius in kilometres, rotation period in hours and number of r
 The axis orientation can be defined in two ways:
 
 1. Enter equatorial coordinates RA and Dec in decimal degrees; AETHER calculates position angle and axis inclination relative to the sky plane.
-2. Enter Spin Axis PA and Spin Axis Inclination manually; using the comet position in the current date's ephemeris, AETHER calculates RA and Dec. PA is measured from North towards East; inclination is 0° in the sky plane, −90° towards the observer and +90° away.
+2. Enter Spin Axis PA and Spin Axis Inclination manually; using the comet position in the current date's ephemeris, AETHER calculates RA and Dec. PA is measured from North towards East; inclination is 0° in the sky plane, −90° when the pole points away from the observer (along the line of sight) and +90° when it points towards the observer.
 
 In both cases, the ecliptic coordinates λ and β and orbital coordinates Φ and I are calculated automatically.""",
 

@@ -1,14 +1,10 @@
 
 extends Node3D
 class_name Emitter
-const RAY_LENGHT = 1000000
 # const N_POINTS = 5
 # const N_POINTS = 0
 
-var particle_scene := preload("res://scenes/particle.tscn")
 # @onready var comet: MeshInstance3D = $"/root/World/CometMesh"
-
-var particles_alive: Array[Particle]
 
 var _point_mesh: PointMesh
 
@@ -26,14 +22,31 @@ var color: Color
 
 ## acceleration of a single particle
 var a: float = 0.0
+## beta_eff (with albedo), used in the dynamics
+var beta: float = 0.0
+## Dust of this jet: diameter (mm) and density (g/cm³); <= 0 = Dust panel value
+var grain_diameter: float = -1.0
+var grain_density: float = -1.0
+## Emitted when acceleration and beta of this jet change
+signal acceleration_updated(acceleration: float, beta_value: float, net_acceleration: float)
 
+# SIM: position and velocity of every grain relative to the nucleus (AU, AU/day)
+var rel_pos: PackedFloat64Array = PackedFloat64Array()
+var rel_vel: PackedFloat64Array = PackedFloat64Array()
+var _comet_pos_prev_tick: PackedFloat64Array = PackedFloat64Array()
+# SIM vs Kepler check: emission epoch (days) and jet velocity of every grain
+var _spawn_offset_days: PackedFloat64Array = PackedFloat64Array()
+var _spawn_rel_vel: PackedFloat64Array = PackedFloat64Array()
+var _tick_offset_days := 0.0
+
+## Key C (INST): new law (jet color) against original law (COMPARE_COLOR)
+static var compare_laws: bool = false
+const COMPARE_COLOR := Color(1.0, 0.45, 0.1) ## orange: original law
 
 #multimesh
 var mm_emitter: MultiMeshInstance3D = MultiMeshInstance3D.new()
 var global_positions: Array[Vector3] ## global position of the mm_emitter at each instance spawned
 var initial_positions: Array[Vector3] ## initial position of the mm_emitter at each instance spawned
-var particle_speeds: Array[float] ## speeds of each particle
-var normal_dirs: Array[Vector3] ## normal_dir of the mm_emitter at each instance spawned
 var time_alive: Array[int] = [] # number of ticks each particle has been alive
 var total_space: Array[float] = [] # total space travelled by the particles
 
@@ -41,9 +54,6 @@ var total_space: Array[float] = [] # total space travelled by the particles
 var num_particles: int = 0
 
 var is_lit: bool = true
-@export var max_particles: int = 10
-@export var particle_per_second: int = 5
-@export var particle_radius: float = 0.05
 @export var enabled: bool = true
 @export var light_source: Light3D
 @export var comet_collider: CollisionObject3D
@@ -147,26 +157,18 @@ func _physics_process(_delta: float) -> void:
 		particle_mesh.get_surface_override_material(0).albedo_color = color.darkened(0.5) # shading the color
 
 
-## Returns whether the emitter is lit by the sun or not, 
-## based on sun inclination and direction angle, comet inclination and comet current rotation angle
-## FIXME: probably this doesn't work properly
+## True if the jet normal points towards the Sun.
 func is_lit_math() -> bool:
-	var comet_basis: Basis = get_parent().global_transform.basis
-	var global_space_normal: Vector3 = comet_basis * norm
-	global_space_normal = global_space_normal.normalized().rotated(Vector3.LEFT, deg_to_rad(Util.sun_direction + 90))
-	var result: float = (Util.sun_direction_vector).dot(global_space_normal)
-	result = (-Util.sun_direction_vector).dot(norm)
-	is_lit = result > 0
+	is_lit = (-Util.sun_direction_vector).dot(norm) > 0
 	return is_lit
 
+## Lit test with the Sun seen from the comet at comet_pos.
+func _is_lit_from(normal_dir: Vector3, comet_pos: PackedFloat64Array) -> bool:
+	return Astro.ecl_to_godot(Astro.v_scale(comet_pos, -1.0)).dot(normal_dir) > 0.0
+
+## Same lit test for a given normal (INST).
 func is_lit_math2(_n_step: int, _angle_per_step: float, _normal: Vector3) -> bool:
-	var comet_basis: Basis = get_parent().global_transform.basis
-	comet_basis = comet_basis * comet_basis.rotated(Vector3.UP, deg_to_rad(_n_step * _angle_per_step))
-	var global_space_normal: Vector3 = _normal.normalized().rotated(Vector3.LEFT, deg_to_rad(Util.sun_direction + 90))
-	# var global_space_normal: Vector3 = _normal.normalized()
-	var result: float = (Util.sun_direction_vector).dot(global_space_normal)
-	result = (-Util.sun_direction_vector).dot(_normal)
-	is_lit = result > 0
+	is_lit = (-Util.sun_direction_vector).dot(_normal) > 0
 	return is_lit
 
 
@@ -175,11 +177,7 @@ func is_lit_math2(_n_step: int, _angle_per_step: float, _normal: Vector3) -> boo
 ## First, it computes when each particle spawns, then based on that it computes the final position of each particle.
 ## TODO: fare in modo che instant_simulation supporti posizione di cometa e sole variabile -> ciò dipende da due variabili globali: 
 ## get_parent().global_transform.origin e Util.sun_direction_vector
-## jpl_import: if set, it contains a dictionary with the JPL data to use for the simulation. Simulation data includes:
-## "date" (String, format "YYYY-MM-DD"), "time" (String, format "HH:MM"),
-## "right_ascension" (String, format "HH MM SS.SS"), "declination" (String, format "DD MM SS.S")
-## It's in the form of {date:[...], time:[...], ...}
-func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dictionary = {}) -> void:
+func instant_simulation(_n_steps: int, _angle_per_step: float) -> void:
 	mm_emitter.multimesh.instance_count = 0
 	mm_emitter.multimesh.use_colors = true
 	mm_emitter.multimesh.use_custom_data = false
@@ -190,7 +188,24 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 	var _normal_dirs: Array[Vector3] = []
 	var time_alive2: Array[int] = []
 	var mm_buffer: PackedFloat32Array = PackedFloat32Array()
-	var is_jpl_import: bool = jpl_import.size() > 0
+	# With ephemerides: heliocentric dynamics; otherwise the original law
+	var dynamics := _heliocentric_dynamics_available()
+	var comet_obs_pos := PackedFloat64Array()
+	var comet_obs_vel := PackedFloat64Array()
+	var mu_grain := 0.0
+	if dynamics:
+		comet_obs_pos = Astro.scene["comet_emit"] # comet at the observed epoch (light-time corrected)
+		comet_obs_vel = Astro.scene["comet_vel"]
+		mu_grain = (1.0 - beta) * Astro.GM_SUN
+	var original_basis: Basis = get_parent().global_transform.basis
+	# comparison-mode statistics
+	var cmp_sum_sep := 0.0
+	var cmp_count := 0
+	var cmp_oldest_age := -1.0
+	var cmp_oldest_new := 0.0
+	var cmp_oldest_old := 0.0
+	var cmp_oldest_sep := 0.0
+	var cmp_oldest_angle := 0.0
 	# var start_comet_transform: Transform3D = get_parent().global_transform
 	# var start_comet_inclination: float = Util.comet_inclination
 	# var start_comet_direction: float = Util.comet_direction
@@ -201,17 +216,43 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 	# for each steps i, compute position of ith particle (if it's spawned)
 	# ie: at step 40(out of 100) the emitter is lit and thus spawns a particle -> compute that particle position at the end of simulation (step 100)
 	for i in range(_n_steps):
-		if is_jpl_import:
-			# TODO: this
-			# var ith_ra := jpl_import["right_ascension"][i]
-			# var ith_dec := jpl_import["declination"][i]
-			# get_tree().call_group("comet", "update_comet_inc_rotation", Util.ra_dec_to_inclination(ith_ra, ith_dec))
-			# get_tree().call_group("comet", "update_comet_dir_rotation", Util.ra_dec_to_direction(ith_ra, ith_dec))
-			# get_tree().call_group("sun", "update_sun_inc_rotation", jpl_import["sun_inclination"][i])
-			# get_tree().call_group("sun", "update_sun_dir_rotation", jpl_import["sun_direction"][i])
-			# update acceleration
-			# update fov
-			pass
+		if dynamics:
+			# Emitted N-1-i steps before the observed date, nucleus rotated by i+1 steps
+			var past_basis: Basis = original_basis * Basis(Vector3.UP, deg_to_rad((i + 1) * _angle_per_step))
+			var emit_normal := update_norm2(initial_norm, past_basis)
+			var time_passed: float = (_n_steps - 1 - i) * Util.jet_rate * 60.0
+			# Comet at the emission epoch: the jet is lit if the Sun of that epoch is above it
+			var comet_at_emission: Array = Astro.propagate(comet_obs_pos, comet_obs_vel, -time_passed / 86400.0, Astro.GM_SUN)
+			if not _is_lit_from(emit_normal, comet_at_emission[0]):
+				continue
+			var displacement := _heliocentric_displacement(emit_normal, time_passed, comet_at_emission, comet_obs_pos, mu_grain)
+			# Emission point on the surface, rotated like the normal in update_norm2
+			var emit_pos: Vector3 = get_parent().global_position + past_basis * position
+			var helio_transform := Transform3D(Util.orbital_basis, emit_pos + displacement)
+			if compare_laws:
+				# Same emission computed with both laws, central particles only
+				var old_displacement := _original_law_displacement(emit_normal, time_passed, Util.orbital_basis)
+				_append_data_to_mm_buffer(mm_buffer, helio_transform, color)
+				_append_data_to_mm_buffer(mm_buffer, Transform3D(Util.orbital_basis, emit_pos + old_displacement), COMPARE_COLOR)
+				var km_per_unit := Util.scale / 1000.0
+				var separation := (displacement - old_displacement).length() * km_per_unit
+				cmp_sum_sep += separation
+				cmp_count += 1
+				if cmp_oldest_age < 0.0:
+					# the first lit emission is the oldest one
+					cmp_oldest_age = time_passed / 86400.0
+					cmp_oldest_new = displacement.length() * km_per_unit
+					cmp_oldest_old = old_displacement.length() * km_per_unit
+					cmp_oldest_sep = separation
+					cmp_oldest_angle = rad_to_deg(displacement.angle_to(old_displacement))
+				continue
+			_normal_dirs.append(emit_normal)
+			time_alive2.append(i + 1) # age N-1-i steps in the diffusion estimate below
+			particle_transforms.append(helio_transform)
+			if diffusion <= 0:
+				for _particle_index in range(density):
+					_append_data_to_mm_buffer(mm_buffer, helio_transform, color)
+			continue
 		var comet_basis: Basis = get_parent().global_transform.basis
 		comet_basis = comet_basis * Basis(Vector3.UP, deg_to_rad((i + 1) * _angle_per_step))
 		var _normal := update_norm2(initial_norm, comet_basis)
@@ -229,12 +270,22 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 		# diffusion the nominal trajectory is only used as the cloud centre and
 		# every visible particle is displaced, avoiding a sharp central curve.
 		if diffusion <= 0:
-			_append_data_to_mm_buffer(mm_buffer, ith_transform, color)
-			for _particle_index in range(1, density):
+			for _particle_index in range(density):
 				_append_data_to_mm_buffer(mm_buffer, ith_transform, color)
 
+	# bigger points in comparison mode, to tell the two colors apart
+	var point_material := _point_mesh.surface_get_material(0) as StandardMaterial3D
+	if point_material:
+		point_material.point_size = 2.0 if (compare_laws and dynamics) else 1.0
+	if compare_laws and dynamics and cmp_count > 0:
+		print("Law comparison - jet %d (%.0f m/s, lat %.0f°): oldest particle (%.2f days) at %.0f km with solar gravity, %.0f km with the original law (%+.2f%%), angle %.2f°, separation %.0f km; mean separation over %d particles: %.0f km" % [
+			jet_id, speed, latitude, cmp_oldest_age, cmp_oldest_new, cmp_oldest_old,
+			(cmp_oldest_new / maxf(cmp_oldest_old, 1e-9) - 1.0) * 100.0, cmp_oldest_angle, cmp_oldest_sep,
+			cmp_count, cmp_sum_sep / cmp_count])
+
+	# print("buffer_size: %d" % mm_buffer.size())
 	# numerical integration to reconstruct diffusion particles
-	if density > 0 and diffusion > 0:
+	if density > 0 and diffusion > 0 and not (compare_laws and dynamics):
 		@warning_ignore("integer_division")
 		var SUBSTEPS: int = clamp(_n_steps / 10, 10, 25)
 		for idx in range(particle_transforms.size()):
@@ -245,13 +296,18 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 			# approximate arc‐length via sampling:
 			var travelled_space := 0.0
 			var prev_pos := Vector3.ZERO
-			for s in range(1, SUBSTEPS + 1):
-				@warning_ignore("integer_division")
-				var sub_age := int(age * s / SUBSTEPS)
-				var sub_t := _accelerate_particle2(sub_age, normal)
-				var pos := sub_t.origin
-				travelled_space += (pos - prev_pos).length()
-				prev_pos = pos
+			if dynamics:
+				# heliocentric law: path length estimated from jet speed and radiation acceleration
+				var time_passed: float = age * Util.jet_rate * 60.0
+				travelled_space = (speed * time_passed + 0.5 * a * (time_passed ** 2)) / Util.scale
+			else:
+				for s in range(1, SUBSTEPS + 1):
+					@warning_ignore("integer_division")
+					var sub_age := int(age * s / SUBSTEPS)
+					var sub_t := _accelerate_particle2(sub_age, normal)
+					var pos := sub_t.origin
+					travelled_space += (pos - prev_pos).length()
+					prev_pos = pos
 
 			# now generate small cloud around the *true* path‐length:
 			var cloud := _generate_diffusion_particles2(travelled_space, final_t.origin)
@@ -263,14 +319,6 @@ func instant_simulation(_n_steps: int, _angle_per_step: float, jpl_import: Dicti
 	# print("Emitter %d multimesh instance count: %d" % [jet_id, mm_emitter.multimesh.instance_count])
 	mm_emitter.multimesh.visible_instance_count = -1
 	mm_emitter.multimesh.set_buffer(mm_buffer)
-	if is_jpl_import:
-		# reset comet and sun to initial position
-		# TODO: this
-		# get_tree().call_group("comet", "update_comet_inc_rotation", start_comet_inclination)
-		# get_tree().call_group("comet", "update_comet_dir_rotation", start_comet_direction)
-		# get_tree().call_group("sun", "update_sun_inc_rotation", start_sun_inclination)
-		# get_tree().call_group("sun", "update_sun_dir_rotation", start_sun_direction)
-		pass
 func _accelerate_particle2(time_alive2: int, _normal_dir: Vector3) -> Transform3D:
 	var new_basis := Util.orbital_basis
 	var time_passed: float = time_alive2 * Util.jet_rate * 60.0
@@ -288,7 +336,6 @@ func _accelerate_particle2(time_alive2: int, _normal_dir: Vector3) -> Transform3
 	var scaled_displacement := global_displacement / Util.scale
 	var final_global_position: Vector3 = global_position + scaled_displacement
 
-	global_positions.append(final_global_position)
 	var final_global_transform := Transform3D(new_basis, final_global_position)
 	return final_global_transform
 	
@@ -326,18 +373,38 @@ func _append_data_to_mm_buffer(buffer: PackedFloat32Array, transf: Transform3D, 
 func tick_optimized(_n_iteration: int) -> void:
 	if density <= 0:
 		return
+	var comet_node := get_parent() as Comet
+	# emission normal and point (the jet as it is now, without ephemerides)
+	var spawn_norm := norm
+	var spawn_pos := global_position
 	# moving each particle
-	for i in range(0, mm_emitter.multimesh.visible_instance_count, density):
-		## Accelerate the central particle of each emission group.
-		_accelerate_particle(i)
-		_generate_diffusion_particles(i)
+	if _heliocentric_dynamics_available() and comet_node.sim_comet_pos.size() == 3:
+		# Epoch of this step (computed by comet_mesh.gd): the last step is the observed date
+		var dt_days := Util.jet_rate * 60.0 / 86400.0
+		var comet_pos_now: PackedFloat64Array = comet_node.sim_comet_pos
+		_tick_offset_days = comet_node.sim_tick_offset_days
+		var mu_grain := (1.0 - beta) * Astro.GM_SUN
+		if _comet_pos_prev_tick.size() == 3:
+			_advance_particles_heliocentric(_comet_pos_prev_tick, comet_pos_now, mu_grain, dt_days)
+		_comet_pos_prev_tick = comet_pos_now
+		# Emission as in INST: nucleus rotated by one more step
+		var spawn_basis: Basis = comet_node.global_transform.basis * Basis(Vector3.UP, deg_to_rad(comet_node.angle_per_step))
+		spawn_norm = update_norm2(initial_norm, spawn_basis)
+		spawn_pos = comet_node.global_position + spawn_basis * position
+	else:
+		for i in range(0, mm_emitter.multimesh.visible_instance_count, density):
+			## Accelerate the central particle of each emission group.
+			_accelerate_particle(i)
+			_generate_diffusion_particles(i)
 		
 	# if _is_lit:
 	# whether to spawn a new particle or not
-	if is_lit_math():
+	# (with the ephemerides: Sun direction at the epoch of this step)
+	var lit := _is_lit_from(spawn_norm, _comet_pos_prev_tick) if _comet_pos_prev_tick.size() == 3 else is_lit_math()
+	if lit:
 		var first_id := mm_emitter.multimesh.visible_instance_count
 		if first_id + density <= mm_emitter.multimesh.instance_count:
-			_spawn_particle(first_id)
+			_spawn_particle(first_id, spawn_norm, spawn_pos)
 			mm_emitter.multimesh.visible_instance_count = first_id + density
 	update_norm()
 
@@ -349,8 +416,7 @@ func _accelerate_particle(i: int) -> void:
 	# --- 1. Get Particle-Specific Data ---
 	var _normal_dir_as_color := mm_emitter.multimesh.get_instance_custom_data(i) as Color
 	var _normal_dir := Vector3(_normal_dir_as_color.r, _normal_dir_as_color.g, _normal_dir_as_color.b)
-	var new_basis := Basis(Vector3(0, 1, 0), Vector3(-1, 0, 0), Vector3(0, 0, 1))
-	new_basis = Util.orbital_basis
+	var new_basis := Util.orbital_basis
 	var time_passed: float = time_alive[i] * Util.jet_rate * 60.0
 	time_alive[i] += 1
 	# --- 2. Calculate Initial Global Velocity and Acceleration Term  in the global space ---
@@ -382,6 +448,130 @@ func _accelerate_particle(i: int) -> void:
 	mm_emitter.multimesh.set_instance_transform(i, instance_local_transform)
 ## TODO: refactor so that there's only one function that accelerates the particle
 
+## New law (INST): comet back to the emission epoch, grain with comet + jet velocity,
+## Kepler orbit with mu = (1 - beta) GM. Returns the displacement from the nucleus.
+func _heliocentric_displacement(normal_dir: Vector3, time_passed: float, comet_at_emission: Array, comet_obs_pos: PackedFloat64Array, mu_grain: float) -> Vector3:
+	var age_days := time_passed / 86400.0
+	var jet_vel := Astro.v_scale(Astro.godot_to_ecl(normal_dir), Astro.m_s_to_au_day(speed))
+	var grain_vel: PackedFloat64Array = Astro.v_add(comet_at_emission[1], jet_vel)
+	var grain_now: Array = Astro.propagate(comet_at_emission[0], grain_vel, age_days, mu_grain)
+	return Astro.au_to_scene(Astro.v_sub(grain_now[0], comet_obs_pos))
+
+## One velocity Verlet step of the grains relative to the nucleus (SIM).
+func _advance_particles_heliocentric(rc_prev: PackedFloat64Array, rc_now: PackedFloat64Array, mu_grain: float, dt: float) -> void:
+	var gm := Astro.GM_SUN
+	var half := dt * 0.5
+	var s := Astro.AU_M / maxf(Util.scale, 1e-30) # AU -> scene units
+	# nucleus term (the same for every grain), at the previous and current epoch
+	var px := rc_prev[0]
+	var py := rc_prev[1]
+	var pz := rc_prev[2]
+	var p2 := px * px + py * py + pz * pz
+	var fp := gm / (p2 * sqrt(p2))
+	var nx := rc_now[0]
+	var ny := rc_now[1]
+	var nz := rc_now[2]
+	var n2 := nx * nx + ny * ny + nz * nz
+	var fn := gm / (n2 * sqrt(n2))
+	var basis := Util.orbital_basis
+	var mm := mm_emitter.multimesh
+	for i in range(0, mm.visible_instance_count, density):
+		var k := i * 3
+		var x := rel_pos[k]
+		var y := rel_pos[k + 1]
+		var z := rel_pos[k + 2]
+		var vx := rel_vel[k]
+		var vy := rel_vel[k + 1]
+		var vz := rel_vel[k + 2]
+		# half velocity step with the acceleration at the previous epoch
+		var gx := px + x
+		var gy := py + y
+		var gz := pz + z
+		var g2 := gx * gx + gy * gy + gz * gz
+		var fg := mu_grain / (g2 * sqrt(g2))
+		vx += (fp * px - fg * gx) * half
+		vy += (fp * py - fg * gy) * half
+		vz += (fp * pz - fg * gz) * half
+		# full position step
+		x += vx * dt
+		y += vy * dt
+		z += vz * dt
+		# half velocity step with the acceleration at the current epoch
+		gx = nx + x
+		gy = ny + y
+		gz = nz + z
+		g2 = gx * gx + gy * gy + gz * gz
+		fg = mu_grain / (g2 * sqrt(g2))
+		vx += (fn * nx - fg * gx) * half
+		vy += (fn * ny - fg * gy) * half
+		vz += (fn * nz - fg * gz) * half
+		rel_pos[k] = x
+		rel_pos[k + 1] = y
+		rel_pos[k + 2] = z
+		rel_vel[k] = vx
+		rel_vel[k + 1] = vy
+		rel_vel[k + 2] = vz
+		time_alive[i] += 1
+		# ecliptic -> Godot (x, z, -y), in scene units
+		var final_global_position: Vector3 = initial_positions[i] + Vector3(x * s, z * s, -y * s)
+		total_space[i] += (final_global_position - global_positions[i]).length()
+		global_positions[i] = final_global_position
+		mm.set_instance_transform(i, Transform3D(basis, final_global_position))
+		_generate_diffusion_particles(i)
+
+## End of SIM: error of every central grain against Kepler (beta < 1) or RK4.
+func compare_sim_with_kepler() -> Dictionary:
+	if not _heliocentric_dynamics_available() or _spawn_offset_days.is_empty():
+		return {}
+	var mu_grain := (1.0 - beta) * Astro.GM_SUN
+	var rc_end: PackedFloat64Array = Astro.scene["comet_emit"]
+	var vc_end: PackedFloat64Array = Astro.scene["comet_vel"]
+	var count := 0
+	var max_err := 0.0
+	var sum_err := 0.0
+	var max_rel := 0.0
+	var oldest_days := -1.0
+	var oldest_err := 0.0
+	var oldest_dist := 0.0
+	var n := mini(mm_emitter.multimesh.visible_instance_count, _spawn_offset_days.size())
+	for i in range(0, n, density):
+		var offset := _spawn_offset_days[i]
+		if offset >= 0.0:
+			continue # emitted at the last step: no motion yet
+		var k := i * 3
+		var comet_spawn: Array = Astro.propagate(rc_end, vc_end, offset, Astro.GM_SUN)
+		var jet := PackedFloat64Array([_spawn_rel_vel[k], _spawn_rel_vel[k + 1], _spawn_rel_vel[k + 2]])
+		var grain_end: Array = Astro.propagate(comet_spawn[0], Astro.v_add(comet_spawn[1], jet), -offset, mu_grain)
+		var exact_rel := Astro.v_sub(grain_end[0], rc_end)
+		var sim_rel := PackedFloat64Array([rel_pos[k], rel_pos[k + 1], rel_pos[k + 2]])
+		var err_km := Astro.v_len(Astro.v_sub(sim_rel, exact_rel)) * Astro.AU_KM
+		var dist_km := Astro.v_len(exact_rel) * Astro.AU_KM
+		count += 1
+		sum_err += err_km
+		max_err = maxf(max_err, err_km)
+		if dist_km > 0.0:
+			max_rel = maxf(max_rel, err_km / dist_km)
+		if -offset > oldest_days:
+			oldest_days = -offset
+			oldest_err = err_km
+			oldest_dist = dist_km
+	if count == 0:
+		return {}
+	return {"count": count, "max_km": max_err, "mean_km": sum_err / count, "max_rel": max_rel,
+		"oldest_days": oldest_days, "oldest_err_km": oldest_err, "oldest_dist_km": oldest_dist}
+
+## Original law X = V t - 1/2 a t^2 (key C).
+func _original_law_displacement(normal_dir: Vector3, time_passed: float, basis: Basis) -> Vector3:
+	var local_velocity := (normal_dir * speed) * basis
+	var local_displacement := Vector3(local_velocity * time_passed)
+	local_displacement.x -= 0.5 * a * (time_passed ** 2)
+	var global_displacement: Vector3 = local_displacement * basis.transposed()
+	return global_displacement / Util.scale
+
+## True when ephemerides and scale are available for the heliocentric dynamics.
+func _heliocentric_dynamics_available() -> bool:
+	return Astro.has_scene() and Util.scale > 0.0
+
 ## Displace every visible particle of an emission group around its nominal trajectory.
 ## It doesn't update multimesh.visible_instance_count!
 func _generate_diffusion_particles(i: int) -> void:
@@ -399,34 +589,37 @@ func _generate_diffusion_particles(i: int) -> void:
 
 ## Spawns a new particle group in the multimesh at the current emitter position.
 ## It doesn't update multimesh.visible_instance_count!
-func _spawn_particle(first_id: int) -> void:
-	var _initial_position := global_position
+func _spawn_particle(first_id: int, spawn_norm: Vector3, spawn_pos: Vector3) -> void:
+	var _initial_position := spawn_pos
 	var initial_transform := Transform3D(Basis(Vector3.UP, Vector3.LEFT, Vector3.FORWARD), Vector3.ZERO)
 	for particle_offset in range(density):
 		var particle_id := first_id + particle_offset
 		mm_emitter.multimesh.set_instance_color(particle_id, color)
-		mm_emitter.multimesh.set_instance_custom_data(particle_id, Color(norm.x, norm.y, norm.z))
+		mm_emitter.multimesh.set_instance_custom_data(particle_id, Color(spawn_norm.x, spawn_norm.y, spawn_norm.z))
 		mm_emitter.multimesh.set_instance_transform(particle_id, initial_transform)
 		time_alive.append(0)
 		global_positions.append(_initial_position)
 		initial_positions.append(_initial_position)
-		normal_dirs.append(norm)
-		particle_speeds.append(speed)
 		total_space.append(0)
+		# heliocentric dynamics: the grain starts from the nucleus with the jet velocity
+		rel_pos.append_array(PackedFloat64Array([0.0, 0.0, 0.0]))
+		var jet_vel := Astro.v_scale(Astro.godot_to_ecl(spawn_norm), Astro.m_s_to_au_day(speed))
+		rel_vel.append_array(jet_vel)
+		_spawn_offset_days.append(_tick_offset_days)
+		_spawn_rel_vel.append_array(jet_vel)
 
-## Computes radiation-pressure acceleration and beta with Qpr = 1.
-## Optical albedo is not part of this calculation.
+## Radiation acceleration (Qpr = 1 + albedo) and beta.
 func update_acceleration() -> void:
 	var values := Util.calculate_dust_radiation(
 		Util.particle_diameter, Util.particle_density, Util.sun_comet_distance)
 	if values.is_empty():
-		a = 0.0
 		Util.accel_val_line_edit.text = "N/A"
 		Util.beta_val_line_edit.text = "N/A"
-		return
-	a = float(values["acceleration"])
-	Util.accel_val_line_edit.text = String.num(a, 10)
-	Util.beta_val_line_edit.text = String.num(float(values["beta"]), 10)
+	else:
+		Util.accel_val_line_edit.text = String.num(float(values["net"]), 10)
+		Util.beta_val_line_edit.text = String.num(float(values["beta"]), 10)
+	# a and beta of the jet with its own dust
+	_update_jet_acceleration()
 	if Util.PRINT_UPDATE_METHOD: print("Acceleration: %.10f m/s²" % a)
 
 func update_initial_norm(_lat: float, _long: float) -> void:
@@ -455,10 +648,6 @@ func set_number_particles(num: int) -> void:
 	mm_emitter.multimesh.instance_count = num_particles
 
 # Cleanup methods
-func reset_particles() -> void:
-	for particle in particles_alive:
-		particle.queue_free()
-	particles_alive.clear()
 func reset_multimesh() -> void:
 	mm_emitter.multimesh.instance_count = 0
 	mm_emitter.multimesh.visible_instance_count = 0
@@ -467,9 +656,12 @@ func reset_multimesh() -> void:
 	total_space.clear()
 	global_positions.clear()
 	initial_positions.clear()
-	normal_dirs.clear()
-	particle_speeds.clear()
 	time_alive.clear()
+	rel_pos.clear()
+	rel_vel.clear()
+	_comet_pos_prev_tick.clear()
+	_spawn_offset_days.clear()
+	_spawn_rel_vel.clear()
 func destroy_multimesh() -> void:
 	mm_emitter.queue_free()
 #endregion Simulation related
@@ -527,21 +719,38 @@ func update_color(_color: Color) -> void:
 #endregion update methods
 
 
-func tick() -> void:
-	# trigger tick() on every particles alive
-	for particle in particles_alive:
-		particle.tick()
-	# then spawn a new particle if needed
-	if is_lit and particles_alive.size() < max_particles:
-		var particle := particle_scene.instantiate() as Particle
-		# particle.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-		particle.top_level = true
-		particle.normal_direction = norm
-		particle.enabled = true
-		particle.time_to_live = 10
-		particle.color = color
-		add_child(particle)
-		particle.global_position = self.global_position
-		particle.add_to_group("particle")
-		particles_alive.append(particle)
-	update_norm()
+#region Dust per jet
+## Acceleration and beta of this jet with its own dust.
+func _update_jet_acceleration() -> void:
+	var values := _jet_dust_values(Util.sun_comet_distance)
+	if values.is_empty():
+		a = 0.0
+		beta = 0.0
+		acceleration_updated.emit(0.0, 0.0, 0.0)
+	else:
+		a = float(values["acceleration"])
+		beta = float(values["beta_eff"]) # dynamics: radiation with albedo
+		acceleration_updated.emit(a, float(values["beta"]), float(values["net"]))
+
+## Radiation acceleration and beta of the grains of this jet at distance_au.
+func _jet_dust_values(distance_au: float) -> Dictionary:
+	var d := grain_diameter if grain_diameter > 0.0 else Util.particle_diameter
+	var rho := grain_density if grain_density > 0.0 else Util.particle_density
+	return Util.calculate_dust_radiation(d, rho, distance_au)
+
+## During SIM: dust values of the jet at the distance of the step (display only).
+func show_dust_at_distance(distance_au: float) -> void:
+	var values := _jet_dust_values(distance_au)
+	if values.is_empty():
+		acceleration_updated.emit(0.0, 0.0, 0.0)
+	else:
+		acceleration_updated.emit(float(values["acceleration"]), float(values["beta"]), float(values["net"]))
+
+func update_grain_diameter(value: float) -> void:
+	grain_diameter = value
+	_update_jet_acceleration()
+
+func update_grain_density(value: float) -> void:
+	grain_density = value
+	_update_jet_acceleration()
+#endregion

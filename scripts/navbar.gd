@@ -93,92 +93,37 @@ func _sync_center() -> void:
 	get_tree().call_group("comet", "update_coordinate_grid_labels")
 
 		
-#TODO: Simplify this!
+## Old tab buttons of the bottom bar: each one toggles its tab and hides the others.
+const OLD_TABS := ["CometTab", "JetsTab", "SimTab", "HelpPanel", "ScaleTab", "JPLTab"]
+
+func _toggle_only_tab(tab_name: String) -> void:
+	for other: String in OLD_TABS:
+		if other != tab_name:
+			get_node(other).visible = false
+	get_node(tab_name).visible = not get_node(tab_name).visible
+
 ## Toggle CometTab and hides all other tabs
 func _on_cometbtn_pressed() -> void:
-	if $JetsTab.visible:
-		$JetsTab.visible = false
-	if $SimTab.visible:
-		$SimTab.visible = false
-	if $HelpPanel.visible:
-		$HelpPanel.visible = false
-	if $ScaleTab.visible:
-		$ScaleTab.visible = false
-	if $JPLTab.visible:
-		$JPLTab.visible = false
-	$CometTab.visible = not $CometTab.visible
+	_toggle_only_tab("CometTab")
 
 ## Toggle JetsTab and hides all other tabs
 func _on_jetsbtn_pressed() -> void:
-	if $CometTab.visible:
-		$CometTab.visible = false
-	if $SimTab.visible:
-		$SimTab.visible = false
-	if $HelpPanel.visible:
-		$HelpPanel.visible = false
-	if $ScaleTab.visible:
-		$ScaleTab.visible = false
-	if $JPLTab.visible:
-		$JPLTab.visible = false
-	$JetsTab.visible = not $JetsTab.visible
+	_toggle_only_tab("JetsTab")
 
 ## Toggle SimTab and hides all other tabs
 func _on_sim_btn_pressed() -> void:
-	if $CometTab.visible:
-		$CometTab.visible = false
-	if $JetsTab.visible:
-		$JetsTab.visible = false
-	if $HelpPanel.visible:
-		$HelpPanel.visible = false
-	if $ScaleTab.visible:
-		$ScaleTab.visible = false
-	if $JPLTab.visible:
-		$JPLTab.visible = false
-
-	$SimTab.visible = not $SimTab.visible
+	_toggle_only_tab("SimTab")
 
 ## Toggle HelpTab and hides all other tabs
 func _on_help_btn_pressed() -> void:
-	if $CometTab.visible:
-		$CometTab.visible = false
-	if $JetsTab.visible:
-		$JetsTab.visible = false
-	if $SimTab.visible:
-		$SimTab.visible = false
-	if $ScaleTab.visible:
-		$ScaleTab.visible = false
-	if $JPLTab.visible:
-		$JPLTab.visible = false
-	$HelpPanel.visible = not $HelpPanel.visible
-	
+	_toggle_only_tab("HelpPanel")
+
 func _on_scale_btn_pressed() -> void:
-	if $CometTab.visible:
-		$CometTab.visible = false
-	if $JetsTab.visible:
-		$JetsTab.visible = false
-	if $SimTab.visible:
-		$SimTab.visible = false
-	if $HelpPanel.visible:
-		$HelpPanel.visible = false
-	if $JPLTab.visible:
-		$JPLTab.visible = false
-	$ScaleTab.visible = not $ScaleTab.visible
+	_toggle_only_tab("ScaleTab")
 
 func _on_jpl_btn_pressed() -> void:
-	if $CometTab.visible:
-		$CometTab.visible = false
-	if $JetsTab.visible:
-		$JetsTab.visible = false
-	if $SimTab.visible:
-		$SimTab.visible = false
-	if $HelpPanel.visible:
-		$HelpPanel.visible = false
-	if $ScaleTab.visible:
-		$ScaleTab.visible = false
-	$JPLTab.visible = not $JPLTab.visible
-	return
+	_toggle_only_tab("JPLTab")
 
-		
 # Maybe make a scene button that automatically on pressed trigger this function?
 func _on_trigger_rot_btn_pressed() -> void:
 	get_tree().call_group("trigger_rotation", "trigger_rotation")
@@ -202,13 +147,6 @@ func _on_toggle_y_btn_pressed() -> void:
 ## Toggle Sun Axis
 func _on_toggle_sun_btn_pressed() -> void:
 	get_tree().call_group("toggle_axis", "toggle_axis", AxisArrow.AXIS_TYPE.SUN)
-
-## Spawns an emitter at a given latitude and longitude. No Longer Used
-func _on_spawn_emitter_pressed() -> void:
-	var lat: float = float($"JetsTab/Control/Latitude".text)
-	var long: float = float($"JetsTab/Control/Longitude".text)
-	
-	get_tree().call_group("latitude", "spawn_emitter_at", lat, long)
 
 ## Opens the OS Native file explorer to save the current configuration in a file
 func _on_save_btn_pressed() -> void:
@@ -246,19 +184,19 @@ func _on_load_btn_pressed() -> void:
 	file_explorer.visible = true
 
 func disable_btn(btn_name: String) -> void:
-	var btn := $TabButtons/ColorRect/HBoxContainer.get_node(btn_name)
+	var btn := $TabButtons/ColorRect/HBoxContainer.get_node_or_null(btn_name)
 	if btn:
 		btn.disabled = true
 		btn.modulate = Color(0.5, 0.5, 0.5, 1)
 	else:
-		print("Button not found: ", name)
+		push_warning("Button not found: " + btn_name)
 func enable_btn(btn_name: String) -> void:
-	var btn := $TabButtons/ColorRect/HBoxContainer.get_node(btn_name)
+	var btn := $TabButtons/ColorRect/HBoxContainer.get_node_or_null(btn_name)
 	if btn:
 		btn.disabled = false
 		btn.modulate = Color(1, 1, 1, 1)
 	else:
-		print("Button not found: ", name)
+		push_warning("Button not found: " + btn_name)
 
 func _on_screenshot_btn_pressed() -> void:
 	file_explorer.file_mode = FileDialog.FILE_MODE_SAVE_FILE
@@ -315,8 +253,11 @@ func _on_file_explorer_file_selected(path: String) -> void:
 			minicamera_img.save_png(path)
 			print("Minicamera screenshot saved to: ", path)
 		else:
+			# during SIM the panels show the SIM epoch: save the selected date values
+			get_tree().call_group("comet", "restore_observed_display")
 			get_tree().call_group("save", "save_data")
 			SaveManager.save(path)
+			get_tree().call_group("comet", "refresh_sim_display")
 	if file_explorer.file_mode == FileDialog.FILE_MODE_OPEN_FILE:
 		SaveManager.load(path)
 		get_tree().call_group("load", "load_data")
@@ -451,57 +392,8 @@ func _on_quit_btn_pressed() -> void:
 	get_tree().quit()
 
 
-func _on_settings_btn_pressed() -> void:
-	if not $Navbar/ModelBtn.button_pressed:
-		return
-	if not $Navbar/SettingsBtn.button_pressed:
-		return
-	print("Enabling settings tab, disabling model tab")
-	$Navbar/ModelBtn.button_pressed = false
-	var model_tab_nodes := get_tree().get_nodes_in_group("model_tab")
-	for node in model_tab_nodes:
-		node.visible = false
-	var help_tab_nodes := get_tree().get_nodes_in_group("help_tab")
-	for node in help_tab_nodes:
-		node.visible = false
-	var settings_tab_nodes := get_tree().get_nodes_in_group("settings_tab")
-	for node in settings_tab_nodes:
-		node.visible = true
-	
-
-
-func _on_model_btn_pressed() -> void:
-	if not $Navbar/SettingsBtn.button_pressed:
-		return
-	print("Enabling model tab, disabling settings tab")
-	$Navbar/SettingsBtn.button_pressed = false
-	var model_tab_nodes := get_tree().get_nodes_in_group("model_tab")
-	for node in model_tab_nodes:
-		node.visible = true
-	var settings_tab_nodes := get_tree().get_nodes_in_group("settings_tab")
-	for node in settings_tab_nodes:
-		node.visible = false
-	var help_tab_nodes := get_tree().get_nodes_in_group("help_tab")
-	for node in help_tab_nodes:
-		node.visible = false
-		
-func _on_help_node_btn_pressed() -> void:
-	if not $Navbar/HelpBtn.button_pressed:
-		return
-	print("Enabling model tab, disabling settings tab")
-	$Navbar/HelpBtn.button_pressed = false
-	var model_tab_nodes := get_tree().get_nodes_in_group("model_tab")
-	for node in model_tab_nodes:
-		node.visible = false
-	var settings_tab_nodes := get_tree().get_nodes_in_group("settings_tab")
-	for node in settings_tab_nodes:
-		node.visible = false
-	var help_tab_nodes := get_tree().get_nodes_in_group("help_tab")
-	for node in help_tab_nodes:
-		node.visible = true
-
 func _on_navbar_tab_changed(tab: int) -> void:
-	var groups := ["settings_tab", "model_tab", "application_tab", "help_tab", "credits_tab"]
+	var groups := ["settings_tab", "model_tab", "orbit_tab", "help_tab", "credits_tab"]
 	for index in range(groups.size()):
 		for node in get_tree().get_nodes_in_group(groups[index]):
 			node.visible = index == tab
@@ -511,7 +403,6 @@ func _on_toggle_date_btn_pressed() -> void:
 	Util.date_label.visible = not Util.date_label.visible
 
 func _on_toggle_nucleus_date_btn_pressed() -> void:
-	print("Toggling nucleus date label visibility")
 	Util.nucleus_date_label.visible = not Util.nucleus_date_label.visible
 
 
@@ -519,10 +410,8 @@ func _on_toggle_transparency_toggled(toggled_on: bool) -> void:
 	if $"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg".texture == null:
 		return
 	$/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg.visible = toggled_on
-	# Keep the live 3D viewport opaque. SubViewportContainer uses additive
-	# compositing, so its black background contributes nothing over the CCD and
-	# particle edges do not pass through OpenGL's transparent alpha path.
-	sub_viewport_container.get_node("SubViewport").transparent_bg = false
+	# check if overlay_img exists
+	sub_viewport_container.get_node("SubViewport").transparent_bg = toggled_on
 	sub_viewport_container.modulate.a = $SimTab/Control/TransparencySlider.value if toggled_on else 1.0
 
 func _on_toggle_nucleus_grid_btn_pressed() -> void:
@@ -669,7 +558,6 @@ func capture_overlays_with_alpha() -> Image:
 	var excluded_nodes: Array[CanvasItem] = [
 		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/SubViewportContainer",
 		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/OverlayImg",
-		$"/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/CompositeBackground",
 	]
 	# The live NSV marker is regenerated at export resolution below. Excluding it
 	# from the screen capture prevents the marker from appearing twice.

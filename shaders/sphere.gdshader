@@ -11,6 +11,17 @@ uniform float longitude_lines = 12.0;
 uniform float line_thickness : hint_range(0.0, 0.1) = 0.01;
 // Thickness of outline of the lat/long line
 uniform float border_thickness : hint_range(0.0, 0.1) = 0.002;
+// Minimum brightness of the surface, so that the side in shadow stands out from the
+// black background (0 = original, night side lit only by the ambient light).
+// It is added as emission, so the lit side becomes slightly brighter too.
+uniform float shadow_brightness : hint_range(0.0, 1.0) = 0.25;
+// Grid colours, chosen in the Inspector (defaults = original white lines, red equator,
+// black outline)
+uniform vec3 grid_color : source_color = vec3(1.0, 1.0, 1.0);
+uniform vec3 equator_color : source_color = vec3(1.0, 0.0, 0.0);
+uniform vec3 outline_color : source_color = vec3(0.0, 0.0, 0.0);
+// Meridian of longitude 0 (UV.x = 0, where the jets with longitude 0 are placed)
+uniform vec3 prime_meridian_color : source_color = vec3(1.0, 1.0, 1.0);
 
 
 float grid_line(float value, float num_lines, float thickness, out float index) {
@@ -24,9 +35,9 @@ float grid_line(float value, float num_lines, float thickness, out float index) 
 
 
 void fragment() {
-    vec3 black_color = vec3(0.0);
-    vec3 white_color = vec3(1.0);
-    vec3 red_color = vec3(1.0, 0.0, 0.0);
+    vec3 black_color = outline_color;
+    vec3 white_color = grid_color;
+    vec3 red_color = equator_color;
 
     vec3 mixed_color = texture(comet_texture, UV).rgb;
 	if (grid_enabled){
@@ -59,9 +70,14 @@ void fragment() {
 	    mixed_color = mix(mixed_color, black_color, lat_outer_mask);
 	    mixed_color = mix(mixed_color, lat_line_color, lat_inner_mask);
 
+	    // prime meridian: first line (index 0), also reached at the seam (UV.x = 1)
+	    bool is_prime = (lon_idx == 0.0) || (lon_idx == longitude_lines);
+	    vec3 lon_line_color = is_prime ? prime_meridian_color : white_color;
+
 	    // Apply longitude lines (black outline then white fill)
 	    mixed_color = mix(mixed_color, black_color, lon_outer_mask);
-	    mixed_color = mix(mixed_color, white_color, lon_inner_mask);
+	    mixed_color = mix(mixed_color, lon_line_color, lon_inner_mask);
 	}
     ALBEDO = mixed_color;
+    EMISSION = mixed_color * shadow_brightness;
 }

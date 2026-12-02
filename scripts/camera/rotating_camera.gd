@@ -24,6 +24,7 @@ var _is_dragging: bool = false
 
 
 func _ready() -> void:
+	add_to_group("rotating_camera")
 	if enabled:
 		make_current() # Make this camera the current one
 		projection = PROJECTION_ORTHOGONAL # starting in orthogonal
@@ -37,6 +38,10 @@ func _ready() -> void:
 		# Util.starting_distance = Util.starting_visible_area / 2
 		# starting_distance = Util.starting_distance
 		_update_camera_transform() # Set initial position and orientation
+
+## Recomputes the camera transform (date changed)
+func refresh_camera_transform() -> void:
+	_update_camera_transform()
 
 func _unhandled_key_input(event: InputEvent) -> void:
 	if not enabled:
@@ -103,6 +108,16 @@ func _update_camera_transform() -> void:
 	if _target_node:
 		_target_position = _target_node.position
 	# else, it uses the default _target_position (Vector3.ZERO or whatever it was last)
+
+	if Astro.has_scene():
+		# Earth view: along Earth -> comet with celestial North up (East on the left)
+		var earth_view := Basis.looking_at(Astro.scene["los"], Astro.scene["north"])
+		var orbit := earth_view * Basis(Vector3.UP, _yaw) * Basis(Vector3.RIGHT, _pitch)
+		transform = Transform3D(orbit, _target_position + orbit.z * distance)
+		get_tree().call_group("camera", "update_mini_camera", transform)
+		return
+
+	# Without ephemerides: original behaviour
 
 	# Calculate camera position based on yaw, pitch, and distance
 	var new_transform := Transform3D.IDENTITY

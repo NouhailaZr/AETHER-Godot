@@ -11,11 +11,7 @@ enum ANIMATION_STATE {
 @onready var shader_material: ShaderMaterial = self.get_active_material(0) as ShaderMaterial
 
 #debug/metrics related
-@onready var fps_label: Label = $"/root/Hud/Body/DebugPanel/Control/DebugContainer/FPSLabel"
-@onready var steps_label: Label = $"/root/Hud/Body/DebugPanel/Control/DebugContainer/StepsLabel"
-@onready var time_label: Label = $"/root/Hud/Body/DebugPanel/Control/DebugContainer/SimTimeLabel"
 var total_sim_time: float = 0.0
-@onready var debug_sphere: MeshInstance3D = $"/root/World/DebugRotationSphere"
 
 #switch dateViewport/Panel/DateLabel
 # @onready var switch_date: LineEdit = $"/root/Hud/Body/CometTab/Control/SwitchDate/CurrDateLineEdit"
@@ -71,6 +67,9 @@ var hold_started_prev := false
 @onready var repeat_timer: Timer = get_node("/root/Hud/Body/CometTab/RepeatTimer")
 
 func _ready() -> void:
+	add_to_group("state_vectors_listener")
+	# Orbit trace in the Earth view, with its "Orbit" button (see orbit_trace.gd)
+	add_child(OrbitTrace.new())
 	var integration_step_field: SanitizedEdit = get_node_or_null("/root/Hud/Body/JetsTab/Control/JetRateEdit")
 	if integration_step_field != null:
 		update_jet_rate(maxf(float(integration_step_field.text), Util.MIN_INTEGRATION_STEP_MINUTES))
@@ -157,11 +156,15 @@ func _simulation_parameters() -> Array:
 		Util.particle_diameter, Util.particle_density, Util.albedo, current_date_index]
 	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
 		values.append([emitter.get_instance_id(), emitter.latitude, emitter.longitude,
-			emitter.speed, emitter.density, emitter.diffusion, emitter.color])
+			emitter.speed, emitter.density, emitter.diffusion, emitter.color, emitter.beta])
 	return values
 		
 # Called every frame. 'delta' is the elapsed time since the previous frame.
 func _process(_delta: float) -> void:
+	# In top view the buttons animate the orbits: the dust simulation is idle
+	if animation_slider.is_top_view_active():
+		_hide_sim_label()
+		return
 	if animation_slider.is_stop_enabled() and not rebuilding_simulation:
 		var parameters := _simulation_parameters()
 		if parameters != applied_parameters and parameters != requested_parameters:
@@ -174,6 +177,7 @@ func _process(_delta: float) -> void:
 			if n_steps <= 0:
 				animation_state = ANIMATION_STATE.STOPPED
 				quaternion = Util.equatorial_rotation
+				_print_sim_vs_kepler()
 			else:
 				for _i in speed_sim:
 					if n_steps <= 0:
@@ -185,11 +189,6 @@ func _process(_delta: float) -> void:
 		ANIMATION_STATE.PAUSED, ANIMATION_STATE.STOPPED:
 			pass
 
-	# Prints on the debug panel how many FPS and TPS (Tick Per Second)
-	# fps_label.text = "FPS:" + str(Engine.get_frames_per_second())
-	# steps_label.text = "Steps:%d/%d" % [step_counter, n_steps + step_counter + 1]
-	# time_label.text = "Time: %.3f" % (total_sim_time)
-
 
 #region Simulation related
 
@@ -197,21 +196,39 @@ func _process(_delta: float) -> void:
 ## Each tick spawn a new particle from the jet
 func tick(n_iteration: int) -> void:
 	# var time_passed: float = (n_iteration - 1) / (60 / jet_rate)
+	# comet position at the epoch of this step, computed once for all the jets
+	_update_sim_comet_state(n_iteration)
 	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
-		# emitter.tick()
 		# print("tick:%f"%n_iteration)
 		emitter.tick_optimized(n_iteration)
 	animation_slider.tick()
-	var _bas := transform.basis
 	rotate_object_local(Vector3.UP, deg_to_rad(angle_per_step))
-	# Qui NON ricalcolo dai JPL/camera.
-	# Compenso solo la rotazione della cometa.
+	# Only the rotation: the geometry of the selected date does not change during SIM
 	apply_velocity_axis_from_world_dir()
+	_show_sim_epoch(n_iteration)
+
+
+## Comet position at the epoch of SIM step n_iteration (read by the jets)
+var sim_comet_pos := PackedFloat64Array()
+var sim_tick_offset_days := 0.0
+
+func _update_sim_comet_state(n_iteration: int) -> void:
+	if not Astro.has_scene():
+		sim_comet_pos = PackedFloat64Array()
+		sim_tick_offset_days = 0.0
+		return
+	var steps_to_end := step_counter + n_steps - 1 - n_iteration
+	sim_tick_offset_days = -steps_to_end * jet_rate * 60.0 / 86400.0
+	var comet_now: Array = Astro.propagate(Astro.scene["comet_emit"], Astro.scene["comet_vel"],
+		sim_tick_offset_days, Astro.GM_SUN)
+	sim_comet_pos = comet_now[0]
 
 ## Instant simulation. Basically it spawns all particles at once, without any delay.
 ## Then it computes the final position of each particle
 func instant_simulation() -> void:
 	simulation_setup()
+	_hide_sim_epoch()
+	# print("Instant simulation with n_steps:%d and angle_per_step:%f" % [n_steps, angle_per_step])
 	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
 		emitter.instant_simulation(n_steps, angle_per_step)
 	animation_slider.instant_simulation()
@@ -229,7 +246,9 @@ func simulation_setup() -> void:
 		emitter.update_acceleration()
 
 	Util.equatorial_rotation = quaternion
-	look_at(Util.sun_direction_vector, Vector3.UP)
+	# look_at needs a point: Sun -> comet direction applied to the comet position
+	var up := Vector3.UP if absf(Util.sun_direction_vector.normalized().dot(Vector3.UP)) < 0.99 else Vector3.FORWARD
+	look_at(global_position + Util.sun_direction_vector, up)
 	rotate(transform.basis.y, deg_to_rad(-90))
 	transform.basis = transform.basis.orthonormalized()
 	Util.orbital_basis = transform.basis
@@ -243,6 +262,7 @@ func simulation_setup() -> void:
 	simulation_origin = quaternion
 	applied_parameters = _simulation_parameters()
 	requested_parameters = applied_parameters.duplicate(true)
+	update_orbital_position_from_jpl()
 
 	
 ## Called by play_animation_slider._on_play_btn_pressed
@@ -259,7 +279,8 @@ func animation_started() -> void:
 		ANIMATION_STATE.STOPPED:
 			animation_state = ANIMATION_STATE.STARTED
 		_:
-			push_warning("Unexpected animation transition to STARTED")
+			print("From RESUME to STARTED should never happen")
+			pass
 			
 	if animation_state == ANIMATION_STATE.STARTED:
 		simulation_setup()
@@ -286,7 +307,6 @@ func animation_stopped() -> void:
 	#reset_rotation()
 	# delete all particles
 	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
-		emitter.reset_particles()
 		emitter.update_norm()
 		emitter.reset_multimesh()
 
@@ -294,10 +314,12 @@ func animation_stopped() -> void:
 	step_counter = 0
 	n_steps = 0
 	total_sim_time = 0
+	_hide_sim_epoch()
 
 	#quaternion = Util.equatorial_rotation
 	get_tree().call_group("enable", "enable_btn", "LoadBtn")
 
+	
 ## Called by play_animation_slider._on_speed_up_btn_pressed
 func speed_up(value: int) -> void:
 	speed_sim = value
@@ -339,8 +361,6 @@ func trigger_rotation() -> void:
 	rotation_enabled = not rotation_enabled
 	for emitter in get_tree().get_nodes_in_group("emitter"):
 		emitter.enabled = rotation_enabled
-	for particle in get_tree().get_nodes_in_group("particle"):
-		particle.enabled = rotation_enabled
 func reset_rotation() -> void:
 	rotation_enabled = false
 	for emitter in get_tree().get_nodes_in_group("emitter"):
@@ -385,19 +405,19 @@ func update_radius(value: float) -> void:
 func update_direction_rotation(value: float) -> void:
 	if Util.PRINT_UPDATE_METHOD: print("Updated comet PA:%f"%value)
 	Util.comet_direction = fposmod(value, 360.0)
-	
+	# The 3D orientation uses the pole RA/Dec: they must be updated first
+	update_ra_dec_from_pa_incl()
 	update_comet_orientation()
 	update_velocity_axis()
-	update_ra_dec_from_pa_incl()
 	
 func update_inclination_rotation(value: float) -> void:
 	if Util.PRINT_UPDATE_METHOD: print("Updated comet inclination:%f"%value)
 	# The rendering code historically stores the opposite sign internally.
 	# The UI and coordinate transformations always use the documented value.
 	Util.comet_inclination = - value
+	update_ra_dec_from_pa_incl()
 	update_comet_orientation()
 	update_velocity_axis()
-	update_ra_dec_from_pa_incl()
 	
 #jets related
 func update_jet_rate(value: float) -> void:
@@ -419,6 +439,8 @@ func update_scale(value: float) -> void:
 func update_albedo(value: float) -> void:
 	if Util.PRINT_UPDATE_METHOD: print("Updated albedo:%f"%value)
 	Util.albedo = value
+	# Qpr = 1 + albedo: beta and accelerations change
+	get_tree().call_group("emitter", "update_acceleration")
 func update_particle_diameter(value: float) -> void:
 	if Util.PRINT_UPDATE_METHOD: print("Updated particle_diameter:%f"%value)
 	Util.particle_diameter = value
@@ -588,7 +610,18 @@ func update_subsolar_latitude() -> void:
 	# var phi := deg_to_rad(245.1)
 	# var true_anomaly := deg_to_rad(272.6)
 	Util.subsolar_latitude = asin(sin(I) * sin(true_anomaly + phi))
+	# 3D angle Sun - nucleus equator (warns if it differs from the formula above)
+	if Astro.has_scene():
+		var lat_3d := Astro.subsolar_latitude_deg(Astro.pole_godot(Util.alpha_p, Util.delta_p))
+		if absf(lat_3d - rad_to_deg(Util.subsolar_latitude)) > 0.01:
+			push_warning("Subsolar latitude: 3D geometry %.3f°, original formula %.3f°" % [lat_3d, rad_to_deg(Util.subsolar_latitude)])
+		Util.subsolar_latitude = deg_to_rad(lat_3d)
 	Util.subsolar_lat_line_edit.text = str("%.2f" % rad_to_deg(Util.subsolar_latitude))
+	# print("I: ", I)
+	# print("phi: ", phi)
+	# print("true_anomaly: ", true_anomaly)
+	# print("Util.subsolar_latitude: ", Util.subsolar_latitude)
+	# print("Util.subsolar_lat_line_edit.text: ", Util.subsolar_lat_line_edit.text)
 
 func update_velocity_axis() -> void:
 	if not is_node_ready():
@@ -598,6 +631,12 @@ func update_velocity_axis() -> void:
 	if Util.jpl_data == null or Util.jpl_data.size() == 0:
 		return
 	if current_date_index < 0 or current_date_index >= Util.jpl_data.size():
+		return
+
+	if Astro.has_scene():
+		# Velocity relative to the Earth (apparent motion, Horizons Sky_mot_PA)
+		velocity_world_dir = Astro.scene["velocity_relative"]
+		apply_velocity_axis_from_world_dir()
 		return
 
 	var camera: Camera3D = get_node_or_null("/root/Hud/Viewport/Panel/CoordinateGrid/AspectRatioContainer/SubViewportContainer/SubViewport/RotatingCamera")
@@ -638,32 +677,38 @@ func switch_date_set_date(date: String, reset: bool = false) -> void:
 		current_date_index = 0
 	else:
 		for i in range(Util.jpl_data.size()):
-			var d := str(Util.jpl_data[i]["date"])
-			var t := str(Util.jpl_data[i]["time"]).substr(0, 2) + ":00"
-			if date == d + " " + t:
+			if date == Util.row_date_string(i):
 				current_date_index = i
 				break
 
 	Util.date_label.text = date
+	_hide_sim_label() # the SIM epoch label belongs to the previous date
 	Util.nucleus_date_label.text = date
 
+	# Physical geometry (Sun, comet and Earth positions) before everything else
+	update_orbital_position_from_jpl()
 	update_pa_incl()
 	update_lambda_beta()
 	update_i_phi()
 	update_subsolar_latitude()
+	get_tree().call_group("rotating_camera", "refresh_camera_transform")
 	
-	Util.sun_pa_line_edit.set_value(float(Util.jpl_data[current_date_index]["sun_pa"]))
 	var current_entry: Dictionary = Util.jpl_data[current_date_index]
+	# Sun panel from the 3D geometry; without it, from the ephemeris table
+	var geo: Dictionary = Astro.scene
+	Util.sun_pa_line_edit.set_value(float(geo.get("sun_pa", current_entry["sun_pa"])))
 	Util.psang = float(current_entry.get("psang", current_entry.get("sun_pa", 0.0)))
 	Util.psamv = float(current_entry.get("psamv", current_entry.get("sky_motion_pa", 0.0)))
 	Util.sky_motion_pa = float(current_entry.get("sky_motion_pa", Util.psamv))
-	Util.sun_incl_line_edit.set_value(float(Util.jpl_data[current_date_index]["sto"]))
-	Util.sun_dist_line_edit.set_value(float(Util.jpl_data[current_date_index]["sun_distance_r"]))
-	Util.scale_line_edit.set_value(float(Util.jpl_data[current_date_index]["delta"]))
+	Util.sun_incl_line_edit.set_value(float(geo.get("sto", current_entry["sto"])))
+	Util.sun_dist_line_edit.set_value(float(geo.get("r", current_entry["sun_distance_r"])))
+	Util.scale_line_edit.set_value(float(geo.get("delta", current_entry["delta"])))
+	# Computed values: read-only while the geometry comes from the ephemerides
+	_set_sun_panel_read_only(Astro.has_scene())
 
 	update_velocity_axis()
 	update_coordinate_grid_labels()
-	if not Util.is_simulation and animation_slider.is_stop_enabled():
+	if not Util.is_simulation and animation_slider.is_stop_enabled() and not animation_slider.is_top_view_active():
 		request_reload()
 	
 ## update grid labels
@@ -709,43 +754,30 @@ func _switch_date_prev_next_date(prev_next: int, first_last: int) -> void:
 		return
 	# current_date_index-1 or +1 based on prev_next
 	current_date_index += prev_next
-	if current_date_index < 0:
-		current_date_index = Util.jpl_data.size() - 1
-	elif first_last == 1:
+	# first/last are checked first: "|<" on the first row must stay there
+	if first_last == 1:
 		current_date_index = Util.jpl_data.size() - 1
 	elif first_last == -1:
 		current_date_index = 0
+	elif current_date_index < 0:
+		current_date_index = Util.jpl_data.size() - 1
 	elif current_date_index >= Util.jpl_data.size():
 		current_date_index = 0
-	var date_str: String = str(Util.jpl_data[current_date_index]["date"])
-	var time_str: String = str(Util.jpl_data[current_date_index]["time"])
-	# only the first 2 digits (hours)
-	time_str = time_str.substr(0, 2)
-	switch_date_set_date(date_str + " " + time_str + ":00")
+	switch_date_set_date(Util.row_date_string(current_date_index))
 
 func switch_date_load_saved_date(saved_date: String) -> void:
 	if Util.jpl_data == null or Util.jpl_data.size() == 0:
 		return
 
 	for i in range(Util.jpl_data.size()):
-		var date_str: String = str(Util.jpl_data[i]["date"])
-		var time_str: String = str(Util.jpl_data[i]["time"])
-		time_str = time_str.substr(0, 2)
-		var full_date: String = date_str + " " + time_str + ":00"
-
-		if full_date == saved_date:
+		if Util.row_date_string(i) == saved_date:
 			current_date_index = i
-			switch_date_set_date(full_date)
+			switch_date_set_date(saved_date)
 			return
-	# Se arriviamo qui, la data non è stata trovata
-	push_warning("Data salvata non trovata nei dati JPL: " + saved_date)
-
-	# fallback sicuro: prima riga
-	var date_str_err: String = str(Util.jpl_data[0]["date"])
-	var time_str_err: String = str(Util.jpl_data[0]["time"])
-	time_str_err = time_str_err.substr(0, 2)
+	# date not found: first row
+	push_warning("Saved date not found in the JPL data: " + saved_date)
 	current_date_index = 0
-	switch_date_set_date(date_str_err + " " + time_str_err + ":00")
+	switch_date_set_date(Util.row_date_string(0))
 
 #endregion switch date
 
@@ -773,8 +805,6 @@ func point_y_axis_toward(target_position: Vector3) -> void:
 # Set the object's orientation using this quaternion.
 # This directly sets the rotation part of the global_transform.
 	# var new_quat := Quaternion(Vector3.UP, direction).normalized()
-	if not quaternion.is_equal_approx(target_orientation_quat):
-		quaternion = target_orientation_quat
 	quaternion = target_orientation_quat
 	
 # For debugging:
@@ -787,6 +817,13 @@ func point_y_axis_toward(target_position: Vector3) -> void:
 func update_comet_orientation() -> void:
 	if not is_node_ready():
 		return
+	if Astro.has_scene():
+		# Spin axis from the pole RA/Dec
+		point_y_axis_toward(global_transform.origin + Astro.pole_godot(Util.alpha_p, Util.delta_p))
+		get_tree().call_group("emitter", "update_norm")
+		simulation_origin = quaternion
+		return
+	# Without ephemerides: original behaviour based on PA and inclination
 	# Convert to radians
 	var azimuth_rad := deg_to_rad(Util.comet_direction)
 	var inclination_rad := deg_to_rad(-Util.comet_inclination - 90)
@@ -798,7 +835,6 @@ func update_comet_orientation() -> void:
 
 	var direction := Vector3(x, y, z).normalized()
 	direction = direction.rotated(Vector3.LEFT, deg_to_rad(-90))
-	# debug_sphere.global_position = global_transform.origin + direction * mesh.radius * 3
 	point_y_axis_toward(global_transform.origin + direction)
 	get_tree().call_group("emitter", "update_norm")
 	simulation_origin = quaternion
@@ -837,3 +873,229 @@ func _on_repeat_timer_timeout_forward() -> void:
 		switch_date_next_date()
 	elif is_holding_prev:
 		switch_date_prev_date()
+
+
+#region Heliocentric geometry and top view
+## Geometry of the selected date (comet at the origin).
+func update_orbital_position_from_jpl() -> void:
+	if not _has_current_ephemeris():
+		return
+	Astro.compute_scene_geometry(Util.jpl_data[current_date_index])
+	global_position = Vector3.ZERO
+	# Same convention as the original code: unit vector Sun -> comet
+	Util.sun_direction_vector = -Astro.scene["to_sun"]
+	get_tree().call_group("sun", "update_sun_orientation")
+
+#region SIM epoch
+## During SIM: light towards the Sun of each step and label with km travelled.
+var _sim_label: Label
+var _sim_prev_pos := PackedFloat64Array()
+var _sim_travelled_km := 0.0
+
+func _show_sim_epoch(n_iteration: int) -> void:
+	if not _has_current_ephemeris() or not Astro.has_scene():
+		return
+	_sim_last_iteration = n_iteration
+	var steps_to_end := step_counter + n_steps - 1 - n_iteration
+	var dt_days := jet_rate * 60.0 / 86400.0
+	var geo := Astro.epoch_geometry(-steps_to_end * dt_days)
+	var comet_now: PackedFloat64Array = geo["comet_pos"]
+	if n_iteration == 0 or _sim_prev_pos.size() != 3:
+		_sim_travelled_km = 0.0
+	else:
+		_sim_travelled_km += Astro.v_len(Astro.v_sub(comet_now, _sim_prev_pos)) * Astro.AU_KM
+	_sim_prev_pos = comet_now
+	# light and Sun axis in the direction of the Sun at this epoch
+	var to_sun_now: Vector3 = geo["to_sun"]
+	var sun_turn := rad_to_deg(to_sun_now.angle_to(Astro.scene["to_sun"]))
+	get_tree().call_group("sun", "show_sun_direction", to_sun_now)
+	var entry: Dictionary = Util.jpl_data[current_date_index]
+	var jd_now := Astro.date_to_jd(str(entry["date"]), str(entry["time"])) - steps_to_end * dt_days
+	if _sim_label == null:
+		_sim_label = Util.date_label.duplicate() as Label
+		_sim_label.name = "SimEpochLabel"
+		Util.date_label.get_parent().add_child(_sim_label)
+		_sim_label.anchor_top = Util.date_label.anchor_top - 0.032
+		_sim_label.anchor_bottom = Util.date_label.anchor_bottom - 0.032
+		# smaller than the date label, so the whole line fits in the view
+		_sim_label.add_theme_font_size_override("font_size",
+			roundi(Util.date_label.get_theme_font_size("font_size") * 0.8))
+	_sim_label.add_theme_color_override("font_color", Util.date_label.get_theme_color("font_color"))
+	# epoch values in the panels (_show_sim_values)
+	_sim_label.text = "SIM | travelled %.2f million km | Sun turned %.1f°" % [
+		_sim_travelled_km / 1.0e6, sun_turn]
+	_sim_label.visible = true
+	_show_sim_values(geo, jd_now)
+
+## SIM epoch label hidden (top view, date changed); shown again at the next SIM step.
+func _hide_sim_label() -> void:
+	if _sim_label != null and _sim_label.visible:
+		_sim_label.visible = false
+
+## Back to the observed date: label hidden, light in the observed Sun direction.
+func _hide_sim_epoch() -> void:
+	_sim_prev_pos = PackedFloat64Array()
+	_sim_travelled_km = 0.0
+	_sim_last_iteration = -1
+	if _sim_label != null:
+		_sim_label.visible = false
+	get_tree().call_group("sun", "update_sun_orientation")
+	restore_observed_display()
+
+#region SIM values in real time
+## During SIM the panels show the values of each step (display only).
+var _sim_values_shown := false
+var _sim_last_iteration := -1
+
+## SanitizedEdit scripts extend Control on LineEdit nodes: text is set dynamically.
+func _show_sim_values(geo: Dictionary, jd_now: float) -> void:
+	var date := Astro.jd_to_string(jd_now)
+	Util.date_label.text = date
+	Util.nucleus_date_label.text = date
+	Util.sun_dist_line_edit.set("text", str(float(geo["r"])))
+	Util.scale_line_edit.set("text", str(float(geo["delta"])))
+	_show_ccd_scale(float(geo["delta"]))
+	Util.sun_pa_line_edit.set_value(float(geo["sun_pa"]), false)
+	Util.sun_incl_line_edit.set_value(float(geo["sto"]), false)
+	var sky: Dictionary = SPIN_AXIS_COORDINATES.equatorial_to_sky(
+		Util.alpha_p, Util.delta_p, float(geo["ra"]), float(geo["dec"]))
+	Util.comet_pa_line_edit.set_value(float(sky["pa"]), false)
+	Util.comet_incl_line_edit.set_value(float(sky["inclination"]), false)
+	var pole := Astro.pole_godot(Util.alpha_p, Util.delta_p)
+	var to_sun: Vector3 = geo["to_sun"]
+	Util.subsolar_lat_line_edit.text = "%.2f" % rad_to_deg(asin(clampf(pole.dot(to_sun), -1.0, 1.0)))
+	_show_net_acceleration(float(geo["r"]))
+	get_tree().call_group("emitter", "show_dust_at_distance", float(geo["r"]))
+	if not _sim_values_shown:
+		_sim_values_shown = true
+		_set_spin_axis_read_only(true)
+
+## Back to the values of the selected date (STOP, INST, before a save).
+func restore_observed_display() -> void:
+	if not _sim_values_shown:
+		return
+	_sim_values_shown = false
+	_set_spin_axis_read_only(false)
+	if not _has_current_ephemeris() or not Astro.has_scene():
+		return
+	var date := Util.row_date_string(current_date_index)
+	Util.date_label.text = date
+	Util.nucleus_date_label.text = date
+	Util.sun_dist_line_edit.set("text", str(Util.sun_dist_line_edit.property_value))
+	Util.scale_line_edit.set("text", str(Util.scale_line_edit.property_value))
+	_show_ccd_scale(Util.earth_comet_delta)
+	Util.sun_pa_line_edit.set_value(float(Astro.scene["sun_pa"]), false)
+	Util.sun_incl_line_edit.set_value(float(Astro.scene["sto"]), false)
+	Util.comet_pa_line_edit.set_value(Util.comet_direction, false)
+	Util.comet_incl_line_edit.set_value(-Util.comet_inclination, false)
+	Util.subsolar_lat_line_edit.text = "%.2f" % rad_to_deg(Util.subsolar_latitude)
+	_show_net_acceleration(Util.sun_comet_distance)
+	get_tree().call_group("emitter", "update_acceleration")
+
+## After a save during SIM (navbar.gd): shows again the values of the current epoch.
+func refresh_sim_display() -> void:
+	if animation_state != ANIMATION_STATE.STOPPED and Util.is_simulation \
+			and _sim_last_iteration >= 0 and not animation_slider.is_top_view_active():
+		_show_sim_epoch(_sim_last_iteration)
+
+## CCD panel: km/pixel and FOV (km) for a given Delta (text only).
+func _show_ccd_scale(delta_au: float) -> void:
+	var km_pixel := sin(Util.tel_resolution / 206265) * delta_au * (Util.AU / 1000)
+	var km_pixel_field := get_node_or_null("/root/Hud/Body/ScaleTab/Control/TelResLineEdit") as LineEdit
+	var fov_km_field := get_node_or_null("/root/Hud/Body/ScaleTab/Control/FOVKmLineEdit") as LineEdit
+	if km_pixel_field:
+		km_pixel_field.text = str(int(round(km_pixel)))
+	if fov_km_field:
+		fov_km_field.text = str(int(round(Util.tel_image_size * km_pixel)))
+
+## Dust panel Accel.: net acceleration of the grains (gravity - radiation pressure).
+func _show_net_acceleration(distance_au: float) -> void:
+	var dust := Util.calculate_dust_radiation(Util.particle_diameter, Util.particle_density, distance_au)
+	Util.accel_val_line_edit.text = "N/A" if dust.is_empty() else String.num(float(dust["net"]), 10)
+
+## PA and inclination read-only during SIM.
+func _set_spin_axis_read_only(read_only: bool) -> void:
+	_set_fields_read_only([Util.comet_pa_line_edit.line_edit, Util.comet_incl_line_edit.line_edit],
+		[Util.comet_pa_line_edit.slider, Util.comet_incl_line_edit.slider], read_only)
+#endregion
+#endregion
+
+## Sun panel and Delta read-only with the ephemerides.
+func _set_sun_panel_read_only(read_only: bool) -> void:
+	_set_fields_read_only([Util.sun_dist_line_edit, Util.scale_line_edit,
+		Util.sun_pa_line_edit.line_edit, Util.sun_incl_line_edit.line_edit],
+		[Util.sun_pa_line_edit.slider, Util.sun_incl_line_edit.slider], read_only)
+
+## Fields and sliders read-only, with grey text.
+func _set_fields_read_only(edits: Array, sliders: Array, read_only: bool) -> void:
+	for edit: Control in edits:
+		edit.set("editable", not read_only)
+		edit.add_theme_color_override("font_uneditable_color", AetherTheme.TEXT_SECONDARY)
+	for slider: Slider in sliders:
+		slider.editable = not read_only
+
+## End of SIM: prints for every jet the error of the SIM against Kepler/RK4.
+func _print_sim_vs_kepler() -> void:
+	if not _has_current_ephemeris() or not Astro.has_scene():
+		return
+	# results first, so the title can name the reference actually used
+	var emitters: Array[Emitter] = []
+	var results: Array[Dictionary] = []
+	var any_kepler := false
+	var any_rk4 := false
+	for emitter: Emitter in get_tree().get_nodes_in_group("emitter"):
+		var res := emitter.compare_sim_with_kepler()
+		if res.is_empty():
+			continue
+		emitters.append(emitter)
+		results.append(res)
+		if emitter.beta < 1.0:
+			any_kepler = true
+		else:
+			any_rk4 = true
+	if results.is_empty():
+		return
+	# reference: Kepler if beta < 1, RK4 if beta >= 1
+	var title := "SIM vs Kepler/RK4 check" if any_kepler and any_rk4 else ("SIM vs Kepler check" if any_kepler else "SIM vs RK4 check")
+	print_rich("[b]%s[/b] (integration step %.1f min, %.2f days simulated): Verlet vs reference solution, central particles" % [
+		title, Util.jet_rate, float(results[0]["oldest_days"])])
+	for idx: int in range(results.size()):
+		var emitter := emitters[idx]
+		var res := results[idx]
+		var reference := "exact Kepler" if emitter.beta < 1.0 else "RK4 30-min steps"
+		print("  jet %d (beta %.4f, reference %s): %d particles; oldest (%.2f days) at %.1f km from the nucleus, error %.4f km (%s of the distance); max error %.4f km, mean %.4f km, max relative error %s" % [
+			emitter.jet_id, emitter.beta, reference, int(res["count"]), float(res["oldest_days"]), float(res["oldest_dist_km"]),
+			float(res["oldest_err_km"]), _sci(float(res["oldest_err_km"]) / maxf(float(res["oldest_dist_km"]), 1e-12)),
+			float(res["max_km"]), float(res["mean_km"]), _sci(float(res["max_rel"]))])
+
+## Scientific notation (e.g. 1.23e-7): GDScript format strings have no %e.
+static func _sci(x: float) -> String:
+	if x == 0.0:
+		return "0"
+	var exponent := floori(log(absf(x)) / log(10.0))
+	return "%.2fe%d" % [x / pow(10.0, exponent), exponent]
+
+## Key C: comparison between the new and the original law of motion (INST).
+func _unhandled_key_input(event: InputEvent) -> void:
+	if event is InputEventKey and event.pressed and not event.echo and event.keycode == KEY_C:
+		Emitter.compare_laws = not Emitter.compare_laws
+		if Emitter.compare_laws:
+			print_rich("[b]Law comparison: ON[/b] - jet color = solar-gravity law, orange = original law (press C to turn off)")
+		else:
+			print("Law comparison: OFF")
+		if can_start_simulation() and _has_current_ephemeris() and not animation_slider.is_top_view_active():
+			rerun_instant_simulation_for_new_date()
+
+## Selects the date of row index (used by the top view).
+func switch_date_to_index(index: int) -> void:
+	if Util.jpl_data == null or Util.jpl_data.size() == 0:
+		return
+	index = clampi(index, 0, Util.jpl_data.size() - 1)
+	switch_date_set_date(Util.row_date_string(index))
+
+## Horizons state vectors arrived: recomputes the current date.
+func on_state_vectors_ready() -> void:
+	# by index: the date label may show another epoch (SIM, top view animation)
+	if _has_current_ephemeris():
+		switch_date_to_index(current_date_index)
+#endregion
